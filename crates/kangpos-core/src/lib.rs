@@ -11,59 +11,9 @@ pub mod variables;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-
-/// Same 16 curated space colors as Larik SQL Studio so `ArcSpaceTheme` keeps
-/// WCAG AAA contrast across every space in both light and dark modes.
-pub const SPACE_COLORS: &[(&str, &str)] = &[
-    ("Sky Blue", "#82B7F8"),
-    ("Indigo", "#6366F1"),
-    ("Emerald", "#10B981"),
-    ("Amber", "#F59E0B"),
-    ("Coral", "#F27B5E"),
-    ("Rose", "#F43F5E"),
-    ("Sky", "#0EA5E9"),
-    ("Violet", "#A855F7"),
-    ("Cobalt", "#3B82F6"),
-    ("Teal", "#14B8A6"),
-    ("Mint", "#34D399"),
-    ("Lime", "#84CC16"),
-    ("Tangerine", "#FB923C"),
-    ("Pink", "#EC4899"),
-    ("Lavender", "#C084FC"),
-    ("Slate", "#64748B"),
-];
-
-pub const DEFAULT_SPACE_COLOR: &str = "#6366F1";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThemePreference {
-    System,
-    #[default]
-    Dark,
-    Light,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowMode {
-    #[default]
-    Windowed,
-    Maximized,
-    Fullscreen,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WindowPlacementState {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    #[serde(default)]
-    pub mode: WindowMode,
-    #[serde(default)]
-    pub display_uuid: Option<String>,
-}
+pub use studio_core::{
+    DEFAULT_SPACE_COLOR, SPACE_COLORS, ThemePreference, WindowMode, WindowPlacementState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]

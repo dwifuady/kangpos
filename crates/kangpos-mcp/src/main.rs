@@ -93,7 +93,7 @@ async fn main() {
     };
 
     let http = Arc::new(HttpState::default());
-    let server = server::McpServer::new(db, http, args.read_only);
+    let server = Arc::new(server::McpServer::new(db, http, args.read_only));
     if let Err(err) = server.run_stdio().await {
         eprintln!("kangpos-mcp: stdio error: {err}");
         std::process::exit(1);

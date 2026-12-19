@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/kangpos-core",
     "crates/kangpos-mcp",
-    "crates/kangpos-update",
     "crates/kangpos-ui",
 ]
 
@@ -36,7 +35,11 @@ ureq = { version = "3.5", default-features = false, features = ["rustls", "platf
 uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
 kangpos-core = { path = "crates/kangpos-core" }
-kangpos-update = { path = "crates/kangpos-update" }
+studio-core = { git = "https://github.com/dwifuady/studio-shell.git", tag = "v0.1.0" }
+studio-update = { git = "https://github.com/dwifuady/studio-shell.git", tag = "v0.1.0" }
+studio-shell = { git = "https://github.com/dwifuady/studio-shell.git", tag = "v0.1.0" }
+studio-preview = { git = "https://github.com/dwifuady/studio-shell.git", tag = "v0.1.0" }
+studio-mcp = { git = "https://github.com/dwifuady/studio-shell.git", tag = "v0.1.0" }
 
 [profile.release]
 lto = "thin"

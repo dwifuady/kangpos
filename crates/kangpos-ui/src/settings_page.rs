@@ -3,16 +3,18 @@ use std::path::Path;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use kangpos_core::ThemePreference;
 use kangpos_core::http::SendOptions;
+use studio_shell::settings::{
+    SettingsNavItem, find_mcp_binary, render_about_card, render_settings_shell,
+    render_updates_settings_section,
+};
 
-use crate::motion::{animate_page_enter, animate_section_enter, transition_px};
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette};
 use crate::update_banner::UpdateState;
@@ -57,202 +59,85 @@ pub fn render_settings_page(
     window: &mut Window,
     cx: &mut Context<KangPosView>,
 ) -> impl IntoElement {
-    let target_nav_width = if page.nav_collapsed {
-        px(56.0)
-    } else {
-        px(210.0)
-    };
-    let nav_width = transition_px("settings-nav-width", target_nav_width, 160, window, cx);
-    let collapsed = page.nav_collapsed;
     let active_section = page.active_section;
-    let section_gen = page.section_gen;
+    let nav_items = vec![
+        SettingsNavItem {
+            id: "appearance",
+            label: "Appearance",
+            icon: IconName::Palette,
+            selected: active_section == SettingsSection::Appearance,
+        },
+        SettingsNavItem {
+            id: "requests",
+            label: "HTTP Requests",
+            icon: IconName::Globe,
+            selected: active_section == SettingsSection::Requests,
+        },
+        SettingsNavItem {
+            id: "mcp",
+            label: "MCP Server",
+            icon: IconName::Terminal,
+            selected: active_section == SettingsSection::Mcp,
+        },
+        SettingsNavItem {
+            id: "updates",
+            label: "Updates",
+            icon: IconName::CircleArrowDown,
+            selected: active_section == SettingsSection::Updates,
+        },
+        SettingsNavItem {
+            id: "about",
+            label: "About",
+            icon: IconName::Info,
+            selected: active_section == SettingsSection::About,
+        },
+    ];
+    let content = match active_section {
+        SettingsSection::Appearance => {
+            render_appearance_section(theme_pref, animations_enabled, arc, palette, cx)
+        }
+        SettingsSection::Requests => render_requests_section(send_options, arc, palette, cx),
+        SettingsSection::Mcp => render_mcp_section(arc, palette, cx),
+        SettingsSection::Updates => render_updates_section(check_for_updates, update, palette, cx),
+        SettingsSection::About => render_about_section(db_path, palette, cx),
+    };
+    let entity_toggle = cx.entity().downgrade();
+    let entity_select = cx.entity().downgrade();
 
-    animate_page_enter(
-        h_flex()
-            .size_full()
-            .rounded(px(11.0))
-            .overflow_hidden()
-            .child(
-                v_flex()
-                    .w(nav_width)
-                    .h_full()
-                    .flex_shrink_0()
-                    .rounded_tl(px(11.0))
-                    .rounded_bl(px(11.0))
-                    .bg(arc.canvas_surface)
-                    .border_r_1()
-                    .border_color(palette.hairline_subtle)
-                    .p(px(10.0))
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .id("settings-nav-toggle")
-                            .size(px(32.0))
-                            .rounded(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.subtle_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = this.settings_page.as_mut() {
-                                    p.nav_collapsed = !p.nav_collapsed;
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(if collapsed {
-                                    IconName::PanelLeftOpen
-                                } else {
-                                    IconName::PanelLeftClose
-                                })
-                                .size(px(14.5))
-                                .text_color(palette.text_secondary),
-                            ),
-                    )
-                    .child(div().h(px(6.0)))
-                    .child(render_nav_item(
-                        "appearance",
-                        "Appearance",
-                        IconName::Palette,
-                        SettingsSection::Appearance,
-                        active_section == SettingsSection::Appearance,
-                        collapsed,
-                        arc,
-                        palette,
-                        cx,
-                    ))
-                    .child(render_nav_item(
-                        "requests",
-                        "HTTP Requests",
-                        IconName::Globe,
-                        SettingsSection::Requests,
-                        active_section == SettingsSection::Requests,
-                        collapsed,
-                        arc,
-                        palette,
-                        cx,
-                    ))
-                    .child(render_nav_item(
-                        "mcp",
-                        "MCP Server",
-                        IconName::Terminal,
-                        SettingsSection::Mcp,
-                        active_section == SettingsSection::Mcp,
-                        collapsed,
-                        arc,
-                        palette,
-                        cx,
-                    ))
-                    .child(render_nav_item(
-                        "updates",
-                        "Updates",
-                        IconName::CircleArrowDown,
-                        SettingsSection::Updates,
-                        active_section == SettingsSection::Updates,
-                        collapsed,
-                        arc,
-                        palette,
-                        cx,
-                    ))
-                    .child(render_nav_item(
-                        "about",
-                        "About",
-                        IconName::Info,
-                        SettingsSection::About,
-                        active_section == SettingsSection::About,
-                        collapsed,
-                        arc,
-                        palette,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .px_6()
-                    .pt_4()
-                    .pb_5()
-                    .overflow_hidden()
-                    .child(animate_section_enter(
-                        div().size_full().child(match active_section {
-                            SettingsSection::Appearance => render_appearance_section(
-                                theme_pref,
-                                animations_enabled,
-                                arc,
-                                palette,
-                                cx,
-                            ),
-                            SettingsSection::Requests => {
-                                render_requests_section(send_options, arc, palette, cx)
-                            }
-                            SettingsSection::Mcp => render_mcp_section(arc, palette, cx),
-                            SettingsSection::Updates => {
-                                render_updates_section(check_for_updates, update, palette, cx)
-                            }
-                            SettingsSection::About => render_about_section(db_path, palette),
-                        }),
-                        ElementId::NamedInteger("settings-section-enter".into(), section_gen),
-                    )),
-            ),
-        "settings-page-enter",
+    render_settings_shell(
+        page.nav_collapsed,
+        page.section_gen,
+        arc,
+        palette,
+        nav_items,
+        content,
+        window,
+        cx,
+        move |_, _, cx| {
+            let _ = entity_toggle.update(cx, |this, cx| {
+                if let Some(p) = this.settings_page.as_mut() {
+                    p.nav_collapsed = !p.nav_collapsed;
+                }
+                cx.notify();
+            });
+        },
+        move |id, _, cx| {
+            let section = match id {
+                "appearance" => SettingsSection::Appearance,
+                "requests" => SettingsSection::Requests,
+                "mcp" => SettingsSection::Mcp,
+                "updates" => SettingsSection::Updates,
+                _ => SettingsSection::About,
+            };
+            let _ = entity_select.update(cx, |this, cx| {
+                if let Some(p) = this.settings_page.as_mut() {
+                    p.active_section = section;
+                    p.section_gen = p.section_gen.wrapping_add(1);
+                }
+                cx.notify();
+            });
+        },
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_nav_item(
-    id: &'static str,
-    label: &'static str,
-    icon: IconName,
-    section: SettingsSection,
-    selected: bool,
-    collapsed: bool,
-    arc: ArcSpaceTheme,
-    palette: StudioPalette,
-    cx: &mut Context<KangPosView>,
-) -> AnyElement {
-    h_flex()
-        .id(SharedString::from(format!("settings-nav-{id}")))
-        .h(px(36.0))
-        .px(px(10.0))
-        .rounded(px(10.0))
-        .items_center()
-        .gap(px(10.0))
-        .cursor_pointer()
-        .when(selected, |d| d.bg(arc.space_accent_soft))
-        .when(!selected, |d| d.hover(|s| s.bg(palette.subtle_hover)))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(p) = this.settings_page.as_mut() {
-                p.active_section = section;
-                p.section_gen = p.section_gen.wrapping_add(1);
-            }
-            cx.notify();
-        }))
-        .child(Icon::new(icon).size(px(14.5)).text_color(if selected {
-            arc.space_accent
-        } else {
-            palette.text_secondary
-        }))
-        .when(!collapsed, |row| {
-            row.child(
-                div()
-                    .text_xs()
-                    .font_weight(if selected {
-                        gpui_kit::FontWeight::SEMIBOLD
-                    } else {
-                        gpui_kit::FontWeight::MEDIUM
-                    })
-                    .text_color(if selected {
-                        arc.space_accent
-                    } else {
-                        palette.text_primary
-                    })
-                    .child(label),
-            )
-        })
-        .into_any_element()
 }
 
 fn render_appearance_section(
@@ -563,170 +448,36 @@ fn render_updates_section(
     palette: StudioPalette,
     cx: &mut Context<KangPosView>,
 ) -> AnyElement {
-    let supported = update.supported();
-    let busy = update.busy();
-    let status = update.status_line(check_for_updates);
-    let version = update.current_version().to_string();
-
-    div()
-        .id("settings-updates-scroll")
-        .size_full()
-        .overflow_y_scroll()
-        .child(
-            v_flex()
-                .max_w(px(640.0))
-                .gap(px(14.0))
-                .pb_6()
-                .child(
-                    v_flex()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child("Updates"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child(
-                                    "KangPos can check GitHub Releases and install a newer build without leaving the app.",
-                                ),
-                        ),
-                )
-                .when(!supported, |col| {
-                    col.child(
-                        v_flex()
-                            .p(px(14.0))
-                            .gap(px(4.0))
-                            .rounded(px(10.0))
-                            .bg(palette.card_bg)
-                            .border_1()
-                            .border_color(palette.card_border)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary)
-                                    .child("Automatic updates are off for this build"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
-                                        "This build cannot replace its own files, so install new releases manually. Installed version {version}."
-                                    )),
-                            ),
-                    )
-                })
-                .when(supported, |col| {
-                    col.child(
-                        v_flex()
-                            .p(px(16.0))
-                            .gap(px(14.0))
-                            .rounded(px(10.0))
-                            .bg(palette.card_bg)
-                            .border_1()
-                            .border_color(palette.card_border)
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text_primary)
-                                                    .child("Check for updates automatically"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.text_muted)
-                                                    .child(
-                                                        "KangPos checks GitHub Releases once at launch. No workspace data or request details are sent.",
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        Switch::new("settings-updates-switch")
-                                            .checked(check_for_updates)
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.set_check_for_updates(*checked, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(div().h(px(1.0)).w_full().bg(palette.card_border))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.text_secondary)
-                                                    .child(SharedString::from(status)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!("Installed version {version}")),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("updates-check-now")
-                                            .outline()
-                                            .small()
-                                            .label("Check now")
-                                            .disabled(busy)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.check_for_updates_now(cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(palette.text_muted)
-                        .child(
-                            "Downloads are verified against the SHA-256 checksums published with each release. An update that fails verification is never installed.",
-                        ),
-                ),
-        )
-        .into_any_element()
+    let entity_toggle = cx.entity().downgrade();
+    let entity_check = cx.entity().downgrade();
+    render_updates_settings_section(
+        "KangPos",
+        "KangPos checks GitHub Releases once at launch. No workspace data or request details are sent.",
+        check_for_updates,
+        update,
+        palette,
+        move |enabled, _, cx| {
+            let _ = entity_toggle.update(cx, |this, cx| {
+                this.set_check_for_updates(enabled, cx);
+            });
+        },
+        move |_, _, cx| {
+            let _ = entity_check.update(cx, |this, cx| {
+                this.check_for_updates_now(cx);
+            });
+        },
+    )
 }
 
 fn resolve_mcp_binary_path() -> (String, bool) {
+    if let Some(path) = find_mcp_binary("kangpos-mcp") {
+        return (path.display().to_string(), true);
+    }
     let bin_name = if cfg!(windows) {
         "kangpos-mcp.exe"
     } else {
         "kangpos-mcp"
     };
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join(bin_name);
-        let exists = candidate.exists();
-        return (candidate.display().to_string(), exists);
-    }
     (bin_name.to_string(), false)
 }
 
@@ -973,47 +724,20 @@ fn render_mcp_section(
         .into_any_element()
 }
 
-fn render_about_section(db_path: &Path, palette: StudioPalette) -> AnyElement {
-    v_flex()
-        .max_w(px(620.0))
-        .gap(px(14.0))
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(palette.text_primary)
-                .child("KangPos"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .child(format!(
-                    "Version {} · Template-first API client built with Rust & GPUI.",
-                    env!("CARGO_PKG_VERSION")
-                )),
-        )
-        .child(
-            v_flex()
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(palette.card_bg)
-                .border_1()
-                .border_color(palette.card_border)
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_secondary)
-                        .child("SQLite Database Path"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(db_path.display().to_string()),
-                ),
-        )
-        .into_any_element()
+fn render_about_section(
+    db_path: &Path,
+    palette: StudioPalette,
+    cx: &Context<KangPosView>,
+) -> AnyElement {
+    render_about_card(
+        "KangPos",
+        "A template-first API client built with Rust & GPUI.",
+        env!("CARGO_PKG_VERSION"),
+        "MIT licensed",
+        "Spaces, templates, environments, and history are stored in this SQLite database:",
+        db_path,
+        None,
+        palette,
+        cx,
+    )
 }

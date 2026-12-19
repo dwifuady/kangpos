@@ -3924,6 +3924,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "studio-core",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
@@ -3937,6 +3938,7 @@ dependencies = [
  "kangpos-core",
  "serde",
  "serde_json",
+ "studio-mcp",
  "tokio",
  "uuid",
 ]
@@ -3949,25 +3951,15 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "gpui-kit",
- "hayro",
  "kangpos-core",
- "kangpos-update",
  "lsp-types",
  "serde_json",
+ "studio-core",
+ "studio-preview",
+ "studio-shell",
+ "studio-update",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "kangpos-update"
-version = "0.4.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "ureq",
- "winreg",
- "zip",
 ]
 
 [[package]]
@@ -7013,6 +7005,58 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "studio-core"
+version = "0.1.0"
+source = "git+https://github.com/dwifuady/studio-shell.git?tag=v0.1.0#74456b348a580c477957683c784f17eaf011f971"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "studio-mcp"
+version = "0.1.0"
+source = "git+https://github.com/dwifuady/studio-shell.git?tag=v0.1.0#74456b348a580c477957683c784f17eaf011f971"
+dependencies = [
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "studio-preview"
+version = "0.1.0"
+source = "git+https://github.com/dwifuady/studio-shell.git?tag=v0.1.0#74456b348a580c477957683c784f17eaf011f971"
+dependencies = [
+ "gpui-kit",
+ "hayro",
+ "studio-shell",
+]
+
+[[package]]
+name = "studio-shell"
+version = "0.1.0"
+source = "git+https://github.com/dwifuady/studio-shell.git?tag=v0.1.0#74456b348a580c477957683c784f17eaf011f971"
+dependencies = [
+ "gpui-kit",
+ "serde_json",
+ "studio-core",
+ "studio-update",
+ "tokio",
+]
+
+[[package]]
+name = "studio-update"
+version = "0.1.0"
+source = "git+https://github.com/dwifuady/studio-shell.git?tag=v0.1.0#74456b348a580c477957683c784f17eaf011f971"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq",
+ "winreg",
+ "zip",
 ]
 
 [[package]]
