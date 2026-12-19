@@ -463,9 +463,11 @@ fn convert_request(
             &mut request.params,
             TemplateParam {
                 name: v.key,
+                label: None,
                 default: if is_ref { String::new() } else { v.value },
                 required: true,
                 description: v.description,
+                placeholder: None,
                 input_type: None,
                 options: None,
             },

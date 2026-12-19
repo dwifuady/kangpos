@@ -2,6 +2,7 @@
 
 mod command_palette;
 mod completion;
+mod history_page;
 mod image_viewer;
 mod modals;
 mod motion;

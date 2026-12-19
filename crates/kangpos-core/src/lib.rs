@@ -2,6 +2,8 @@ pub mod folder_tree;
 pub mod http;
 pub mod importers;
 pub mod request;
+pub mod response_tools;
+pub mod scripts;
 pub mod storage;
 pub mod sync;
 pub mod variables;
@@ -305,19 +307,59 @@ impl AuthSpec {
 pub enum InputType {
     #[default]
     Text,
+    Number,
+    Boolean,
+    Radio,
     Select,
+    Date,
+    Multiline,
+    Secret,
+}
+
+impl InputType {
+    pub const ALL: [Self; 8] = [
+        Self::Text,
+        Self::Number,
+        Self::Boolean,
+        Self::Radio,
+        Self::Select,
+        Self::Date,
+        Self::Multiline,
+        Self::Secret,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Number => "Number",
+            Self::Boolean => "Boolean",
+            Self::Radio => "Radio",
+            Self::Select => "Dropdown",
+            Self::Date => "Date",
+            Self::Multiline => "Multiline",
+            Self::Secret => "Secret",
+        }
+    }
+
+    pub fn has_options(self) -> bool {
+        matches!(self, Self::Radio | Self::Select)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TemplateParam {
     #[serde(default)]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default)]
     pub default: String,
     #[serde(default)]
     pub required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub input_type: Option<InputType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +367,18 @@ pub struct TemplateParam {
 }
 
 impl TemplateParam {
+    pub fn effective_type(&self) -> InputType {
+        self.input_type.unwrap_or(InputType::Text)
+    }
+
+    pub fn display_label(&self) -> &str {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.name)
+    }
+
     pub fn is_select(&self) -> bool {
         self.input_type == Some(InputType::Select)
     }
@@ -434,6 +488,8 @@ pub struct StoredResponse {
     pub url: String,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_report: Option<scripts::ScriptExecutionReport>,
 }
 
 impl StoredResponse {

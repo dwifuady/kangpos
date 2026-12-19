@@ -1,19 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px, rgb,
+    SharedString, StatefulInteractiveElement as _, Styled as _, anchored, deferred, div, point, px,
+    rgb,
 };
-use kangpos_core::request::unused_params;
+use kangpos_core::request::{preview_resolved_url, request_variables, unused_params};
 use kangpos_core::variables::{
-    ResolveContext, VariableSource, classify_variable, extract_variables, missing_required_params,
-    param_value,
+    ResolveContext, VariableSource, classify_variable, missing_required_params, param_value,
 };
 use kangpos_core::{
     ApiKeyLocation, AuthSpec, BodyFieldKind, BodyType, EnvVariable, HttpMethod, InputType,
@@ -35,6 +36,14 @@ pub enum RequestSection {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputsPanelMode {
+    #[default]
+    Normal,
+    Collapsed,
+    Focused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScriptTab {
     #[default]
     Before,
@@ -50,7 +59,10 @@ pub struct KvRowInputs {
 #[derive(Clone)]
 pub struct ParamDefInputs {
     pub name: Entity<InputState>,
+    pub label: Entity<InputState>,
     pub default: Entity<InputState>,
+    pub placeholder: Entity<InputState>,
+    pub description: Entity<InputState>,
     pub options: Entity<InputState>,
 }
 
@@ -63,6 +75,7 @@ pub struct RequestEditors {
     pub header_inputs: Vec<KvRowInputs>,
     pub body_field_inputs: Vec<KvRowInputs>,
     pub param_value_inputs: HashMap<String, Entity<InputState>>,
+    pub param_textarea_inputs: HashMap<String, Entity<TextareaState>>,
     pub param_def_inputs: Vec<ParamDefInputs>,
     pub auth_bearer_input: Entity<InputState>,
     pub auth_basic_user_input: Entity<InputState>,
@@ -71,22 +84,41 @@ pub struct RequestEditors {
     pub auth_apikey_val_input: Entity<InputState>,
 }
 
+pub struct RequestPaneState<'a> {
+    pub active_section: RequestSection,
+    pub active_script_tab: ScriptTab,
+    pub method_dropdown_open: bool,
+    pub inputs_panel_mode: InputsPanelMode,
+    pub open_param_dropdown: Option<&'a str>,
+    pub open_param_type_picker: Option<usize>,
+    pub revealed_secret_params: &'a HashSet<String>,
+    pub is_sending: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_request_pane(
     spec: &RequestSpec,
     param_values: &ParamValues,
     env_vars: &[EnvVariable],
     editors: &RequestEditors,
-    active_section: RequestSection,
-    active_script_tab: ScriptTab,
-    method_dropdown_open: bool,
-    is_sending: bool,
+    state: RequestPaneState<'_>,
     arc: ArcSpaceTheme,
     palette: StudioPalette,
     cx: &mut Context<KangPosView>,
 ) -> AnyElement {
     let mono_font = cx.theme().mono_font_family.clone();
     let m_color = method_color(spec.method, arc.is_dark);
+    let RequestPaneState {
+        active_section,
+        active_script_tab,
+        method_dropdown_open,
+        inputs_panel_mode,
+        open_param_dropdown,
+        open_param_type_picker,
+        revealed_secret_params,
+        is_sending,
+    } = state;
+    let inputs_focused = !spec.params.is_empty() && inputs_panel_mode == InputsPanelMode::Focused;
 
     let resolve_ctx = ResolveContext {
         params: &spec.params,
@@ -94,7 +126,14 @@ pub fn render_request_pane(
         env: env_vars,
         locals: None,
     };
-    let url_vars = extract_variables(&spec.url);
+    let all_vars = request_variables(spec);
+    let url_preview = preview_resolved_url(spec, &resolve_ctx);
+    let has_enabled_query = spec
+        .query
+        .iter()
+        .any(|r| r.enabled && !r.key.trim().is_empty());
+    let show_url_preview = !spec.url.trim().is_empty()
+        && (spec.url.contains("{{") || has_enabled_query || !url_preview.unresolved.is_empty());
     let missing_required = missing_required_params(&spec.params, param_values);
     let unused = unused_params(spec);
 
@@ -252,9 +291,84 @@ pub fn render_request_pane(
                                 .into_any_element()
                         }),
                 )
-                .when(!url_vars.is_empty(), |col| {
+                .when(show_url_preview, |col| {
+                    let preview_url = url_preview.url.clone();
+                    let preview_url_copy = preview_url.clone();
+                    let unresolved_count = url_preview.unresolved.len();
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(arc.canvas_bg.opacity(0.6))
+                            .border_1()
+                            .border_color(palette.hairline_subtle)
+                            .child(
+                                h_flex()
+                                    .id("req-url-preview-copy")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(palette.text_primary))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_text_to_clipboard(
+                                            &preview_url_copy,
+                                            "Copied resolved URL",
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::ArrowRight)
+                                            .size(px(10.5))
+                                            .text_color(palette.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_secondary)
+                                            .child(preview_url),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::Copy)
+                                            .size(px(10.5))
+                                            .text_color(palette.text_muted),
+                                    ),
+                            )
+                            .when(unresolved_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .id("req-url-preview-unresolved")
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(palette.danger.opacity(0.16))
+                                        .hover(|s| s.bg(palette.danger.opacity(0.24)))
+                                        .cursor_pointer()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.danger)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_env_modal(window, cx);
+                                        }))
+                                        .child(format!("{unresolved_count} unresolved")),
+                                )
+                            }),
+                    )
+                })
+                .when(!all_vars.is_empty(), |col| {
                     col.child(h_flex().items_center().gap(px(6.0)).flex_wrap().children(
-                        url_vars.into_iter().map(|name| {
+                        all_vars.into_iter().enumerate().map(|(vi, name)| {
                             let src = classify_variable(&name, &resolve_ctx);
                             let (fg, bg) = match src {
                                 VariableSource::Param => (arc.space_accent, arc.space_accent_soft),
@@ -283,7 +397,16 @@ pub fn render_request_pane(
                                     .params
                                     .iter()
                                     .find(|p| p.name == name)
-                                    .map(|p| param_value(p, param_values).to_string())
+                                    .map(|p| {
+                                        let val = param_value(p, param_values);
+                                        if p.effective_type() == InputType::Secret
+                                            && !val.is_empty()
+                                        {
+                                            "••••••".to_string()
+                                        } else {
+                                            val.to_string()
+                                        }
+                                    })
                                     .unwrap_or_default(),
                                 VariableSource::Env => {
                                     let is_secret = env_vars
@@ -300,13 +423,28 @@ pub fn render_request_pane(
                                 VariableSource::Dynamic => "dynamic".to_string(),
                                 VariableSource::Unresolved => "unresolved".to_string(),
                             };
+                            let clickable = !matches!(src, VariableSource::Dynamic);
                             h_flex()
+                                .id(("req-var-chip", vi))
                                 .px(px(6.0))
                                 .py(px(1.5))
                                 .rounded(px(5.0))
                                 .bg(bg)
                                 .items_center()
                                 .gap(px(4.0))
+                                .when(clickable, |chip| {
+                                    chip.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(
+                                        cx.listener(move |this, _, window, cx| match src {
+                                            VariableSource::Param => {
+                                                this.open_inputs_schema_tab(cx);
+                                            }
+                                            VariableSource::Env | VariableSource::Unresolved => {
+                                                this.open_env_modal(window, cx);
+                                            }
+                                            VariableSource::Dynamic => {}
+                                        }),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .font_family(mono_font.clone())
@@ -337,87 +475,87 @@ pub fn render_request_pane(
                 editors,
                 &missing_required,
                 &unused,
+                inputs_panel_mode,
+                open_param_dropdown,
+                revealed_secret_params,
                 arc,
                 palette,
                 &mono_font,
                 cx,
             ))
         })
-        // --- Section tabs ---
-        .child(
-            h_flex()
-                .h(px(34.0))
-                .px(px(10.0))
-                .gap(px(2.0))
-                .border_b_1()
-                .border_color(palette.hairline_subtle)
-                .items_center()
-                .child(render_section_tab(
-                    "Query",
-                    (enabled_query_count > 0).then(|| enabled_query_count.to_string()),
-                    active_section == RequestSection::Query,
-                    RequestSection::Query,
-                    arc,
-                    palette,
-                    cx,
-                ))
-                .child(render_section_tab(
-                    "Headers",
-                    (enabled_headers_count > 0).then(|| enabled_headers_count.to_string()),
-                    active_section == RequestSection::Headers,
-                    RequestSection::Headers,
-                    arc,
-                    palette,
-                    cx,
-                ))
-                .child(render_section_tab(
-                    "Body",
-                    (spec.body.body_type != BodyType::None)
-                        .then(|| spec.body.body_type.label().to_string()),
-                    active_section == RequestSection::Body,
-                    RequestSection::Body,
-                    arc,
-                    palette,
-                    cx,
-                ))
-                .child(render_section_tab(
-                    "Auth",
-                    (!matches!(spec.auth, AuthSpec::None)).then(|| spec.auth.label().to_string()),
-                    active_section == RequestSection::Auth,
-                    RequestSection::Auth,
-                    arc,
-                    palette,
-                    cx,
-                ))
-                .child(render_section_tab(
-                    "Inputs",
-                    (!spec.params.is_empty()).then(|| spec.params.len().to_string()),
-                    active_section == RequestSection::Inputs,
-                    RequestSection::Inputs,
-                    arc,
-                    palette,
-                    cx,
-                ))
-                .child(render_section_tab(
-                    "Scripts",
-                    (!spec.scripts.before.trim().is_empty()
-                        || !spec.scripts.after.trim().is_empty())
-                    .then(|| "•".to_string()),
-                    active_section == RequestSection::Scripts,
-                    RequestSection::Scripts,
-                    arc,
-                    palette,
-                    cx,
-                )),
-        )
-        // --- Active section body ---
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(match active_section {
+        // --- Section tabs (hidden in Form Focus mode) ---
+        .when(!inputs_focused, |col| {
+            col.child(
+                h_flex()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .gap(px(2.0))
+                    .border_b_1()
+                    .border_color(palette.hairline_subtle)
+                    .items_center()
+                    .child(render_section_tab(
+                        "Query",
+                        (enabled_query_count > 0).then(|| enabled_query_count.to_string()),
+                        active_section == RequestSection::Query,
+                        RequestSection::Query,
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                    .child(render_section_tab(
+                        "Headers",
+                        (enabled_headers_count > 0).then(|| enabled_headers_count.to_string()),
+                        active_section == RequestSection::Headers,
+                        RequestSection::Headers,
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                    .child(render_section_tab(
+                        "Body",
+                        (spec.body.body_type != BodyType::None)
+                            .then(|| spec.body.body_type.label().to_string()),
+                        active_section == RequestSection::Body,
+                        RequestSection::Body,
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                    .child(render_section_tab(
+                        "Auth",
+                        (!matches!(spec.auth, AuthSpec::None))
+                            .then(|| spec.auth.label().to_string()),
+                        active_section == RequestSection::Auth,
+                        RequestSection::Auth,
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                    .child(render_section_tab(
+                        "Schema",
+                        (!spec.params.is_empty()).then(|| spec.params.len().to_string()),
+                        active_section == RequestSection::Inputs,
+                        RequestSection::Inputs,
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                    .child(render_section_tab(
+                        "Scripts",
+                        (!spec.scripts.before.trim().is_empty()
+                            || !spec.scripts.after.trim().is_empty())
+                        .then(|| "•".to_string()),
+                        active_section == RequestSection::Scripts,
+                        RequestSection::Scripts,
+                        arc,
+                        palette,
+                        cx,
+                    )),
+            )
+            // --- Active section body ---
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                match active_section {
                     RequestSection::Query => render_kv_section(
                         "query",
                         &spec.query,
@@ -444,14 +582,22 @@ pub fn render_request_pane(
                         render_body_section(spec, editors, arc, palette, &mono_font, cx)
                     }
                     RequestSection::Auth => render_auth_section(spec, editors, arc, palette, cx),
-                    RequestSection::Inputs => {
-                        render_param_defs_section(spec, editors, arc, palette, &mono_font, cx)
-                    }
+                    RequestSection::Inputs => render_param_defs_section(
+                        spec,
+                        env_vars,
+                        editors,
+                        open_param_type_picker,
+                        arc,
+                        palette,
+                        &mono_font,
+                        cx,
+                    ),
                     RequestSection::Scripts => {
                         render_scripts_section(editors, active_script_tab, arc, palette, cx)
                     }
-                }),
-        )
+                },
+            ))
+        })
         // --- Method dropdown overlay ---
         .when(method_dropdown_open, |el| {
             el.child(
@@ -515,6 +661,9 @@ fn render_inputs_form(
     editors: &RequestEditors,
     missing_required: &[&kangpos_core::TemplateParam],
     unused: &[kangpos_core::TemplateParam],
+    mode: InputsPanelMode,
+    open_param_dropdown: Option<&str>,
+    revealed_secret_params: &HashSet<String>,
     arc: ArcSpaceTheme,
     palette: StudioPalette,
     mono_font: &SharedString,
@@ -522,29 +671,73 @@ fn render_inputs_form(
 ) -> AnyElement {
     let missing_names: Vec<&str> = missing_required.iter().map(|p| p.name.as_str()).collect();
     let unused_names: Vec<&str> = unused.iter().map(|p| p.name.as_str()).collect();
+    let is_collapsed = mode == InputsPanelMode::Collapsed;
+    let is_focused = mode == InputsPanelMode::Focused;
+    let any_modified = spec
+        .params
+        .iter()
+        .any(|p| param_value(p, param_values) != p.default.as_str());
 
     v_flex()
+        .when(is_focused, |d| d.flex_1().min_h_0().rounded_b(px(9.0)))
+        .w_full()
         .px(px(12.0))
         .py(px(8.0))
-        .gap(px(6.0))
+        .gap(px(8.0))
         .bg(arc.canvas_bg.opacity(0.45))
-        .border_b_1()
-        .border_color(palette.hairline_subtle)
+        .when(!is_focused, |d| {
+            d.border_b_1().border_color(palette.hairline_subtle)
+        })
+        // --- Header bar ---
         .child(
             h_flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
+                .flex_shrink_0()
                 .child(
                     h_flex()
                         .items_center()
                         .gap(px(6.0))
                         .child(
+                            h_flex()
+                                .id("inputs-toggle-collapse")
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.subtle_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_inputs_collapsed(cx);
+                                }))
+                                .child(
+                                    Icon::new(if is_collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .size(px(12.5))
+                                    .text_color(palette.text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_secondary)
+                                        .child("Inputs"),
+                                ),
+                        )
+                        .child(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_secondary)
-                                .child("Inputs"),
+                                .px(px(5.0))
+                                .py(px(0.5))
+                                .rounded(px(4.0))
+                                .bg(palette.subtle_fill)
+                                .text_size(px(10.0))
+                                .text_color(palette.text_muted)
+                                .child(spec.params.len().to_string()),
                         )
                         .when(!missing_required.is_empty(), |row| {
                             row.child(
@@ -560,174 +753,746 @@ fn render_inputs_form(
                             )
                         }),
                 )
-                .when(!unused.is_empty(), |row| {
-                    row.child(
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!unused.is_empty(), |row| {
+                            row.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.warning)
+                                            .child(format!("{} unused", unused.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("inputs-add-unused-query")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.warning.opacity(0.16))
+                                            .hover(|s| s.bg(palette.warning.opacity(0.25)))
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.warning)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_unused_params_as_query(window, cx);
+                                            }))
+                                            .child("Add as query params"),
+                                    ),
+                            )
+                        })
+                        .when(any_modified, |row| {
+                            row.child(
+                                h_flex()
+                                    .id("inputs-reset-defaults")
+                                    .h(px(22.0))
+                                    .px(px(7.0))
+                                    .rounded(px(5.0))
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .bg(palette.subtle_fill)
+                                    .hover(|s| s.bg(palette.subtle_hover))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_param_values_to_defaults(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::RotateCcw)
+                                            .size(px(10.5))
+                                            .text_color(palette.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_secondary)
+                                            .child("Reset"),
+                                    ),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .id("inputs-focus-toggle")
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(5.0))
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .bg(if is_focused {
+                                    arc.space_accent_soft
+                                } else {
+                                    palette.subtle_fill
+                                })
+                                .hover(|s| s.bg(palette.subtle_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_inputs_focus_mode(cx);
+                                }))
+                                .child(
+                                    Icon::new(if is_focused {
+                                        IconName::Minimize2
+                                    } else {
+                                        IconName::Maximize2
+                                    })
+                                    .size(px(10.5))
+                                    .text_color(
+                                        if is_focused {
+                                            arc.space_accent
+                                        } else {
+                                            palette.text_muted
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(if is_focused {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_focused {
+                                            arc.space_accent
+                                        } else {
+                                            palette.text_secondary
+                                        })
+                                        .child(if is_focused {
+                                            "Show raw request"
+                                        } else {
+                                            "Form focus"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inputs-edit-schema")
+                                .size(px(22.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(palette.subtle_fill)
+                                .hover(|s| s.bg(palette.subtle_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_inputs_schema_tab(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::SlidersHorizontal)
+                                        .size(px(11.0))
+                                        .text_color(palette.text_secondary),
+                                ),
+                        ),
+                ),
+        )
+        // --- Field rows (hidden when collapsed) ---
+        .when(!is_collapsed, |col| {
+            col.child(
+                div()
+                    .id("inputs-form-rows")
+                    .when(is_focused, |d| d.flex_1().min_h_0())
+                    .when(!is_focused, |d| d.max_h(px(260.0)))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap(px(7.0))
+                            .children(spec.params.iter().enumerate().map(|(i, p)| {
+                                let is_missing = missing_names.contains(&p.name.as_str());
+                                let is_unused = unused_names.contains(&p.name.as_str());
+                                let current = param_value(p, param_values).to_string();
+                                let pname = p.name.clone();
+                                let eff_type = p.effective_type();
+                                let has_custom_label = p
+                                    .label
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|l| !l.is_empty() && l != p.name.as_str());
+                                let desc_text = p
+                                    .description
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                let align_top = matches!(eff_type, InputType::Multiline);
+
+                                h_flex()
+                                    .id(("input-param-row", i))
+                                    .when(align_top, |r| r.items_start())
+                                    .when(!align_top, |r| r.items_center())
+                                    .gap(px(10.0))
+                                    // Label column
+                                    .child(
+                                        v_flex()
+                                            .w(px(164.0))
+                                            .flex_shrink_0()
+                                            .gap(px(1.5))
+                                            .when(align_top, |d| d.pt(px(4.0)))
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .flex_wrap()
+                                                    .child(
+                                                        div()
+                                                            .when(!has_custom_label, |d| {
+                                                                d.font_family(mono_font.clone())
+                                                            })
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(if is_missing {
+                                                                palette.danger
+                                                            } else {
+                                                                arc.space_accent
+                                                            })
+                                                            .truncate()
+                                                            .child(p.display_label().to_string()),
+                                                    )
+                                                    .when(p.required, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(palette.danger)
+                                                                .child("*"),
+                                                        )
+                                                    })
+                                                    .when(has_custom_label, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .font_family(mono_font.clone())
+                                                                .text_size(px(9.5))
+                                                                .text_color(palette.text_muted)
+                                                                .child(format!(
+                                                                    "{{{{{}}}}}",
+                                                                    p.name
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(is_unused, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_size(px(9.5))
+                                                                .text_color(palette.warning)
+                                                                .child("(unused)"),
+                                                        )
+                                                    }),
+                                            )
+                                            .when_some(desc_text, |d, desc| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(palette.text_muted)
+                                                        .line_height(px(13.0))
+                                                        .child(desc),
+                                                )
+                                            }),
+                                    )
+                                    // Control column
+                                    .child(render_typed_param_control(
+                                        i,
+                                        p,
+                                        eff_type,
+                                        &current,
+                                        is_missing,
+                                        editors,
+                                        open_param_dropdown == Some(pname.as_str()),
+                                        revealed_secret_params.contains(&pname),
+                                        arc,
+                                        palette,
+                                        mono_font,
+                                        cx,
+                                    ))
+                            })),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_typed_param_control(
+    i: usize,
+    p: &kangpos_core::TemplateParam,
+    eff_type: InputType,
+    current: &str,
+    is_missing: bool,
+    editors: &RequestEditors,
+    dropdown_open: bool,
+    secret_revealed: bool,
+    arc: ArcSpaceTheme,
+    palette: StudioPalette,
+    mono_font: &SharedString,
+    cx: &mut Context<KangPosView>,
+) -> AnyElement {
+    let pname = p.name.clone();
+    let render_text_fallback = |cx: &mut Context<KangPosView>| {
+        if let Some(input) = editors.param_value_inputs.get(&p.name) {
+            let _ = cx;
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(arc.canvas_bg)
+                .border_1()
+                .border_color(if is_missing {
+                    palette.danger.opacity(0.6)
+                } else {
+                    palette.hairline
+                })
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).appearance(false).bordered(false).xsmall()),
+                )
+                .into_any_element()
+        } else {
+            div().flex_1().into_any_element()
+        }
+    };
+
+    match eff_type {
+        InputType::Text => render_text_fallback(cx),
+        InputType::Number => {
+            let invalid = !current.trim().is_empty() && current.trim().parse::<f64>().is_err();
+            if let Some(input) = editors.param_value_inputs.get(&p.name) {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
                         h_flex()
-                            .items_center()
+                            .h(px(28.0))
+                            .px(px(8.0))
                             .gap(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(arc.canvas_bg)
+                            .border_1()
+                            .border_color(if invalid || is_missing {
+                                palette.danger.opacity(0.65)
+                            } else {
+                                palette.hairline
+                            })
+                            .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(palette.warning)
-                                    .child(format!("{} unused", unused.len())),
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child("#"),
                             )
                             .child(
                                 div()
-                                    .id("inputs-add-unused-query")
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.warning.opacity(0.16))
-                                    .hover(|s| s.bg(palette.warning.opacity(0.25)))
-                                    .cursor_pointer()
-                                    .text_size(px(10.5))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.warning)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_unused_params_as_query(window, cx);
-                                    }))
-                                    .child("Add as query params"),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono_font.clone())
+                                    .child(
+                                        Input::new(input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .xsmall(),
+                                    ),
                             ),
                     )
-                }),
-        )
-        .child(
-            div()
-                .id("inputs-form-rows")
-                .max_h(px(140.0))
-                .overflow_y_scroll()
+                    .when(invalid, |col| {
+                        col.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(palette.danger)
+                                .child("Invalid number"),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div().flex_1().into_any_element()
+            }
+        }
+        InputType::Boolean => {
+            let checked = current.eq_ignore_ascii_case("true");
+            let pname_toggle = pname.clone();
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.0))
+                .items_center()
+                .gap(px(8.0))
                 .child(
-                    v_flex()
-                        .gap(px(5.0))
-                        .children(spec.params.iter().enumerate().map(|(i, p)| {
-                            let is_missing = missing_names.contains(&p.name.as_str());
-                            let is_unused = unused_names.contains(&p.name.as_str());
-                            let current = param_value(p, param_values).to_string();
-                            let pname = p.name.clone();
-
-                            h_flex()
-                                .id(("input-param-row", i))
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    h_flex()
-                                        .w(px(140.0))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .font_family(mono_font.clone())
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(if is_missing {
-                                                    palette.danger
-                                                } else {
-                                                    arc.space_accent
-                                                })
-                                                .truncate()
-                                                .child(p.name.clone()),
-                                        )
-                                        .when(p.required, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.danger)
-                                                    .child("*"),
-                                            )
-                                        })
-                                        .when(is_unused, |d| {
-                                            d.child(
-                                                div()
-                                                    .text_size(px(9.5))
-                                                    .text_color(palette.warning)
-                                                    .child("(unused)"),
-                                            )
-                                        }),
-                                )
-                                .child(if p.is_select() && !p.options_slice().is_empty() {
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .flex_wrap()
-                                        .children(p.options_slice().iter().enumerate().map(
-                                            |(oi, opt)| {
-                                                let selected = current == *opt;
-                                                let pname_click = pname.clone();
-                                                let opt_click = opt.clone();
-                                                div()
-                                                    .id((
-                                                        SharedString::from(format!(
-                                                            "param-opt-{i}-{oi}"
-                                                        )),
-                                                        oi,
-                                                    ))
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .text_xs()
-                                                    .cursor_pointer()
-                                                    .border_1()
-                                                    .border_color(if selected {
-                                                        arc.space_accent
-                                                    } else {
-                                                        palette.hairline
-                                                    })
-                                                    .bg(if selected {
-                                                        arc.space_accent_soft
-                                                    } else {
-                                                        arc.canvas_bg
-                                                    })
-                                                    .text_color(if selected {
-                                                        arc.space_accent
-                                                    } else {
-                                                        palette.text_secondary
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.set_param_select_value(
-                                                            &pname_click,
-                                                            &opt_click,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(opt.clone())
-                                            },
-                                        ))
-                                        .into_any_element()
-                                } else if let Some(input) = editors.param_value_inputs.get(&p.name)
-                                {
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(28.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(arc.canvas_bg)
-                                        .border_1()
-                                        .border_color(if is_missing {
-                                            palette.danger.opacity(0.6)
-                                        } else {
-                                            palette.hairline
-                                        })
-                                        .items_center()
-                                        .child(
-                                            div().flex_1().min_w_0().child(
-                                                Input::new(input)
-                                                    .appearance(false)
-                                                    .bordered(false)
-                                                    .xsmall(),
-                                            ),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    div().flex_1().into_any_element()
-                                })
+                    Switch::new(("param-bool", i))
+                        .checked(checked)
+                        .color(arc.space_accent)
+                        .on_click(cx.listener(move |this, next: &bool, window, cx| {
+                            this.set_param_value(
+                                &pname_toggle,
+                                if *next { "true" } else { "false" },
+                                window,
+                                cx,
+                            );
                         })),
-                ),
-        )
-        .into_any_element()
+                )
+                .child(
+                    div()
+                        .font_family(mono_font.clone())
+                        .text_xs()
+                        .text_color(if checked {
+                            arc.space_accent
+                        } else {
+                            palette.text_muted
+                        })
+                        .child(if checked { "true" } else { "false" }),
+                )
+                .into_any_element()
+        }
+        InputType::Radio => {
+            if p.options_slice().is_empty() {
+                return render_text_fallback(cx);
+            }
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.0))
+                .flex_wrap()
+                .children(p.options_slice().iter().enumerate().map(|(oi, opt)| {
+                    let selected = current == *opt;
+                    let pname_click = pname.clone();
+                    let opt_click = opt.clone();
+                    div()
+                        .id((SharedString::from(format!("param-opt-{i}-{oi}")), oi))
+                        .px(px(9.0))
+                        .py(px(3.5))
+                        .rounded(px(6.0))
+                        .text_xs()
+                        .font_weight(if selected {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if selected {
+                            arc.space_accent
+                        } else {
+                            palette.hairline
+                        })
+                        .bg(if selected {
+                            arc.space_accent_soft
+                        } else {
+                            arc.canvas_bg
+                        })
+                        .text_color(if selected {
+                            arc.space_accent
+                        } else {
+                            palette.text_secondary
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_param_value(&pname_click, &opt_click, window, cx);
+                        }))
+                        .child(opt.clone())
+                }))
+                .into_any_element()
+        }
+        InputType::Select => {
+            if p.options_slice().is_empty() {
+                return render_text_fallback(cx);
+            }
+            let pname_toggle = pname.clone();
+            let placeholder = p
+                .placeholder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Select option…")
+                .to_string();
+            let display_text = if current.is_empty() {
+                placeholder
+            } else {
+                current.to_string()
+            };
+            let current_owned = current.to_string();
+            let options = p.options_slice().to_vec();
+
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .id(("param-select-trigger", i))
+                        .h(px(28.0))
+                        .w_full()
+                        .px(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(arc.canvas_bg)
+                        .border_1()
+                        .border_color(if dropdown_open {
+                            arc.space_accent
+                        } else if is_missing {
+                            palette.danger.opacity(0.6)
+                        } else {
+                            palette.hairline
+                        })
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.subtle_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_param_dropdown(&pname_toggle, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(if current.is_empty() {
+                                    palette.text_muted
+                                } else {
+                                    palette.text_primary
+                                })
+                                .child(display_text),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(11.5))
+                                .text_color(palette.text_muted),
+                        ),
+                )
+                .when(dropdown_open, |wrap| {
+                    wrap.child(deferred(
+                        anchored()
+                            .snap_to_window_with_margin(px(8.0))
+                            .offset(point(px(0.0), px(4.0)))
+                            .child(
+                                v_flex()
+                                    .id(("param-select-menu", i))
+                                    .min_w(px(200.0))
+                                    .max_w(px(360.0))
+                                    .max_h(px(200.0))
+                                    .overflow_y_scroll()
+                                    .p(px(4.0))
+                                    .rounded(px(8.0))
+                                    .bg(palette.modal_bg)
+                                    .border_1()
+                                    .border_color(palette.card_border)
+                                    .shadow_md()
+                                    .occlude()
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        this.close_param_dropdown(cx);
+                                    }))
+                                    .children(options.into_iter().enumerate().map(|(oi, opt)| {
+                                        let active = current_owned == opt;
+                                        let pname_sel = pname.clone();
+                                        let opt_sel = opt.clone();
+                                        h_flex()
+                                            .id((
+                                                SharedString::from(format!(
+                                                    "param-dd-opt-{i}-{oi}"
+                                                )),
+                                                oi,
+                                            ))
+                                            .h(px(28.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .cursor_pointer()
+                                            .when(active, |d| d.bg(palette.subtle_fill))
+                                            .hover(|s| s.bg(palette.subtle_hover))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_param_value(
+                                                    &pname_sel, &opt_sel, window, cx,
+                                                );
+                                                this.close_param_dropdown(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(if active {
+                                                        arc.space_accent
+                                                    } else {
+                                                        palette.text_primary
+                                                    })
+                                                    .child(opt),
+                                            )
+                                            .when(active, |d| {
+                                                d.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(11.0))
+                                                        .text_color(arc.space_accent),
+                                                )
+                                            })
+                                    })),
+                            ),
+                    ))
+                })
+                .into_any_element()
+        }
+        InputType::Date => {
+            if let Some(input) = editors.param_value_inputs.get(&p.name) {
+                let pname_today = pname.clone();
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .gap(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(arc.canvas_bg)
+                            .border_1()
+                            .border_color(if is_missing {
+                                palette.danger.opacity(0.6)
+                            } else {
+                                palette.hairline
+                            })
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::Calendar)
+                                    .size(px(11.5))
+                                    .text_color(palette.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono_font.clone())
+                                    .child(
+                                        Input::new(input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .xsmall(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("param-date-today", i))
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(palette.subtle_fill)
+                            .hover(|s| s.bg(palette.subtle_hover))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                                this.set_param_value(&pname_today, &today, window, cx);
+                            }))
+                            .child("Today"),
+                    )
+                    .into_any_element()
+            } else {
+                div().flex_1().into_any_element()
+            }
+        }
+        InputType::Multiline => {
+            if let Some(ta) = editors.param_textarea_inputs.get(&p.name) {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .p(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(arc.canvas_bg)
+                    .border_1()
+                    .border_color(if is_missing {
+                        palette.danger.opacity(0.6)
+                    } else {
+                        palette.hairline
+                    })
+                    .child(
+                        Textarea::new(ta)
+                            .appearance(false)
+                            .bordered(false)
+                            .xsmall()
+                            .h(px(68.0)),
+                    )
+                    .into_any_element()
+            } else {
+                render_text_fallback(cx)
+            }
+        }
+        InputType::Secret => {
+            if let Some(input) = editors.param_value_inputs.get(&p.name) {
+                let pname_vis = pname.clone();
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .gap(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(arc.canvas_bg)
+                    .border_1()
+                    .border_color(if is_missing {
+                        palette.danger.opacity(0.6)
+                    } else {
+                        palette.hairline
+                    })
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::Lock)
+                            .size(px(11.0))
+                            .text_color(palette.text_muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font.clone())
+                            .child(Input::new(input).appearance(false).bordered(false).xsmall()),
+                    )
+                    .child(
+                        div()
+                            .id(("param-secret-toggle", i))
+                            .size(px(20.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.subtle_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_secret_param_visibility(&pname_vis, window, cx);
+                            }))
+                            .child(
+                                Icon::new(if secret_revealed {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .size(px(12.0))
+                                .text_color(palette.text_muted),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div().flex_1().into_any_element()
+            }
+        }
+    }
 }
 
 fn render_section_tab(
@@ -1455,14 +2220,77 @@ fn render_auth_section(
         .into_any_element()
 }
 
+fn input_type_icon(ty: InputType) -> IconName {
+    match ty {
+        InputType::Text => IconName::Type,
+        InputType::Number => IconName::Hash,
+        InputType::Boolean => IconName::ToggleRight,
+        InputType::Radio => IconName::CircleCheck,
+        InputType::Select => IconName::List,
+        InputType::Date => IconName::Calendar,
+        InputType::Multiline => IconName::TextAlignStart,
+        InputType::Secret => IconName::Lock,
+    }
+}
+
+fn schema_field_box(
+    label: &'static str,
+    input: &Entity<InputState>,
+    mono: Option<&SharedString>,
+    arc: ArcSpaceTheme,
+    palette: StudioPalette,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(3.0))
+        .child(
+            div()
+                .text_size(px(10.0))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_muted)
+                .child(label),
+        )
+        .child(
+            h_flex()
+                .h(px(27.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(arc.canvas_surface)
+                .border_1()
+                .border_color(palette.hairline)
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when_some(mono, |d, f| d.font_family(f.clone()))
+                        .child(Input::new(input).appearance(false).bordered(false).xsmall()),
+                ),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_param_defs_section(
     spec: &RequestSpec,
+    env_vars: &[EnvVariable],
     editors: &RequestEditors,
+    open_param_type_picker: Option<usize>,
     arc: ArcSpaceTheme,
     palette: StudioPalette,
     mono_font: &SharedString,
     cx: &mut Context<KangPosView>,
 ) -> AnyElement {
+    let undeclared_vars: Vec<String> = request_variables(spec)
+        .into_iter()
+        .filter(|name| {
+            !name.starts_with('$')
+                && !spec.params.iter().any(|p| p.name == *name)
+                && kangpos_core::variables::env_lookup(env_vars, name).is_none()
+        })
+        .collect();
+
     v_flex()
         .id("param-defs-scroll")
         .size_full()
@@ -1473,94 +2301,276 @@ fn render_param_defs_section(
             div()
                 .text_xs()
                 .text_color(palette.text_muted)
-                .child("Declare template inputs here. Reference them anywhere as {{name}} — they appear as a form at the top of the tab."),
+                .child("Configure typed input schema here. Reference variables as {{name}} — they render as a form above."),
         )
+        .when(!undeclared_vars.is_empty(), |col| {
+            let preview = undeclared_vars.join(", ");
+            let count = undeclared_vars.len();
+            col.child(
+                h_flex()
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(arc.space_accent_soft.opacity(0.65))
+                    .border_1()
+                    .border_color(arc.space_accent.opacity(0.28))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .child(format!(
+                                "Detected {count} undeclared {{{{var{}}}}}: {preview}",
+                                if count == 1 { "" } else { "s" }
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .id("schema-promote-vars")
+                            .flex_shrink_0()
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(arc.space_accent)
+                            .hover(|s| s.opacity(0.9))
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.promote_unresolved_vars_to_params(window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(11.0))
+                                    .text_color(rgb(0xFFFFFF)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child("Add as inputs"),
+                            ),
+                    ),
+            )
+        })
         .children(
             spec.params
                 .iter()
                 .zip(editors.param_def_inputs.iter())
                 .enumerate()
                 .map(|(idx, (param, inp))| {
-                    let is_select = param.input_type == Some(InputType::Select);
+                    let eff_type = param.effective_type();
                     let required = param.required;
+                    let picker_open = open_param_type_picker == Some(idx);
+                    let show_placeholder = !matches!(
+                        eff_type,
+                        InputType::Boolean | InputType::Radio | InputType::Select
+                    );
+
                     v_flex()
                         .id(("param-def-row", idx))
-                        .p(px(8.0))
+                        .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(arc.canvas_bg)
                         .border_1()
                         .border_color(palette.hairline_subtle)
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        // Row 1: Name | Type dropdown | Required toggle | Delete
                         .child(
                             h_flex()
                                 .gap(px(8.0))
-                                .items_center()
+                                .items_end()
+                                .child(schema_field_box(
+                                    "Variable name",
+                                    &inp.name,
+                                    Some(mono_font),
+                                    arc,
+                                    palette,
+                                ))
                                 .child(
-                                    h_flex()
-                                        .w(px(140.0))
-                                        .h(px(28.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(arc.canvas_surface)
-                                        .border_1()
-                                        .border_color(palette.hairline)
-                                        .items_center()
+                                    v_flex()
+                                        .w(px(136.0))
+                                        .flex_shrink_0()
+                                        .gap(px(3.0))
+                                        .relative()
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .font_family(mono_font.clone())
-                                                .child(
-                                                    Input::new(&inp.name)
-                                                        .appearance(false)
-                                                        .bordered(false)
-                                                        .xsmall(),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(28.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(arc.canvas_surface)
-                                        .border_1()
-                                        .border_color(palette.hairline)
-                                        .items_center()
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_muted)
+                                                .child("Control type"),
+                                        )
                                         .child(
-                                            div().flex_1().min_w_0().child(
-                                                Input::new(&inp.default)
-                                                    .appearance(false)
-                                                    .bordered(false)
-                                                    .xsmall(),
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(("param-def-type", idx))
-                                        .h(px(26.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.subtle_fill)
-                                        .hover(|s| s.bg(palette.subtle_hover))
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .text_size(px(11.0))
-                                        .text_color(palette.text_secondary)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_param_def_type(idx, cx);
-                                        }))
-                                        .child(if is_select { "Select" } else { "Text" }),
+                                            h_flex()
+                                                .id(("param-def-type", idx))
+                                                .h(px(27.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(arc.canvas_surface)
+                                                .border_1()
+                                                .border_color(if picker_open {
+                                                    arc.space_accent
+                                                } else {
+                                                    palette.hairline
+                                                })
+                                                .hover(|s| s.bg(palette.subtle_hover))
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(5.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_param_type_picker(idx, cx);
+                                                }))
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            Icon::new(input_type_icon(eff_type))
+                                                                .size(px(11.5))
+                                                                .text_color(arc.space_accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(palette.text_primary)
+                                                                .child(eff_type.label()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Icon::new(IconName::ChevronDown)
+                                                        .size(px(11.0))
+                                                        .text_color(palette.text_muted),
+                                                ),
+                                        )
+                                        .when(picker_open, |wrap| {
+                                            wrap.child(deferred(
+                                                anchored()
+                                                    .snap_to_window_with_margin(px(8.0))
+                                                    .offset(point(px(0.0), px(4.0)))
+                                                    .child(
+                                                        v_flex()
+                                                            .id(("param-type-menu", idx))
+                                                            .w(px(152.0))
+                                                            .p(px(4.0))
+                                                            .rounded(px(8.0))
+                                                            .bg(palette.modal_bg)
+                                                            .border_1()
+                                                            .border_color(palette.card_border)
+                                                            .shadow_md()
+                                                            .occlude()
+                                                            .on_mouse_down_out(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.close_param_type_picker(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .children(
+                                                                InputType::ALL
+                                                                    .into_iter()
+                                                                    .enumerate()
+                                                                    .map(|(ti, candidate)| {
+                                                                        let active =
+                                                                            candidate == eff_type;
+                                                                        h_flex()
+                                                                            .id((
+                                                                                SharedString::from(
+                                                                                    format!(
+                                                                                        "ptype-{idx}-{ti}"
+                                                                                    ),
+                                                                                ),
+                                                                                ti,
+                                                                            ))
+                                                                            .h(px(27.0))
+                                                                            .px(px(8.0))
+                                                                            .rounded(px(6.0))
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .gap(px(6.0))
+                                                                            .cursor_pointer()
+                                                                            .when(active, |d| {
+                                                                                d.bg(palette
+                                                                                    .subtle_fill)
+                                                                            })
+                                                                            .hover(|s| {
+                                                                                s.bg(palette
+                                                                                    .subtle_hover)
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      window,
+                                                                                      cx| {
+                                                                                    this.set_param_def_type(
+                                                                                        idx,
+                                                                                        candidate,
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .items_center()
+                                                                                    .gap(px(6.0))
+                                                                                    .child(
+                                                                                        Icon::new(
+                                                                                            input_type_icon(
+                                                                                                candidate,
+                                                                                            ),
+                                                                                        )
+                                                                                        .size(px(11.5))
+                                                                                        .text_color(
+                                                                                            if active {
+                                                                                                arc.space_accent
+                                                                                            } else {
+                                                                                                palette.text_muted
+                                                                                            },
+                                                                                        ),
+                                                                                    )
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .text_xs()
+                                                                                            .text_color(
+                                                                                                if active {
+                                                                                                    arc.space_accent
+                                                                                                } else {
+                                                                                                    palette.text_primary
+                                                                                                },
+                                                                                            )
+                                                                                            .child(
+                                                                                                candidate
+                                                                                                    .label(),
+                                                                                            ),
+                                                                                    ),
+                                                                            )
+                                                                            .when(active, |d| {
+                                                                                d.child(
+                                                                                    Icon::new(
+                                                                                        IconName::Check,
+                                                                                    )
+                                                                                    .size(px(11.0))
+                                                                                    .text_color(
+                                                                                        arc.space_accent,
+                                                                                    ),
+                                                                                )
+                                                                            })
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .id(("param-def-req", idx))
-                                        .h(px(26.0))
-                                        .px(px(8.0))
+                                        .h(px(27.0))
+                                        .px(px(9.0))
                                         .rounded(px(6.0))
                                         .bg(if required {
                                             palette.danger.opacity(0.16)
@@ -1571,6 +2581,11 @@ fn render_param_defs_section(
                                         .items_center()
                                         .cursor_pointer()
                                         .text_size(px(11.0))
+                                        .font_weight(if required {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        })
                                         .text_color(if required {
                                             palette.danger
                                         } else {
@@ -1584,8 +2599,8 @@ fn render_param_defs_section(
                                 .child(
                                     div()
                                         .id(("param-def-del", idx))
-                                        .size(px(24.0))
-                                        .rounded(px(5.0))
+                                        .size(px(27.0))
+                                        .rounded(px(6.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -1601,25 +2616,52 @@ fn render_param_defs_section(
                                         ),
                                 ),
                         )
-                        .when(is_select, |card| {
-                            card.child(
-                                h_flex()
-                                    .h(px(26.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(arc.canvas_surface)
-                                    .border_1()
-                                    .border_color(palette.hairline)
-                                    .items_center()
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&inp.options)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .xsmall(),
-                                        ),
-                                    ),
-                            )
+                        // Row 2: Label | Default | Placeholder (optional)
+                        .child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .items_end()
+                                .child(schema_field_box(
+                                    "Label (optional)",
+                                    &inp.label,
+                                    None,
+                                    arc,
+                                    palette,
+                                ))
+                                .child(schema_field_box(
+                                    "Default value",
+                                    &inp.default,
+                                    Some(mono_font),
+                                    arc,
+                                    palette,
+                                ))
+                                .when(show_placeholder, |row| {
+                                    row.child(schema_field_box(
+                                        "Placeholder (optional)",
+                                        &inp.placeholder,
+                                        None,
+                                        arc,
+                                        palette,
+                                    ))
+                                }),
+                        )
+                        // Row 3: Description
+                        .child(schema_field_box(
+                            "Description (optional)",
+                            &inp.description,
+                            None,
+                            arc,
+                            palette,
+                        ))
+                        // Row 4: Options (for Radio / Select)
+                        .when(eff_type.has_options(), |card| {
+                            card.child(schema_field_box(
+                                "Options (comma-separated)",
+                                &inp.options,
+                                None,
+                                arc,
+                                palette,
+                            ))
                         })
                 }),
         )

@@ -9,9 +9,9 @@ use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, UniformListScrollHandle, WeakEntity, Window, div, px, uniform_list,
+    AnyElement, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, UniformListScrollHandle, WeakEntity, Window, div, px, uniform_list,
 };
 use kangpos_core::folder_tree::{FolderNode, build_folder_tree};
 use kangpos_core::storage::{Template, TemplateFolder};
@@ -19,6 +19,101 @@ use kangpos_core::{HttpMethod, RequestSpec};
 
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette, method_color};
+
+#[derive(Debug, Clone)]
+pub struct DraggedTemplate {
+    pub id: String,
+    pub name: String,
+    pub method: HttpMethod,
+    pub folder: String,
+    pub is_pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraggedFolder {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+}
+
+struct DraggedTemplateGhost {
+    name: SharedString,
+    method: HttpMethod,
+    is_dark: bool,
+    bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    mono_font: SharedString,
+}
+
+impl Render for DraggedTemplateGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .font_family(self.mono_font.clone())
+                    .text_size(px(9.5))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(method_color(self.method, self.is_dark))
+                    .child(self.method.short_label()),
+            )
+            .child(
+                div()
+                    .max_w(px(200.0))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text)
+                    .child(self.name.clone()),
+            )
+    }
+}
+
+struct DraggedFolderGhost {
+    name: SharedString,
+    accent: Hsla,
+    bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+}
+
+impl Render for DraggedFolderGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                Icon::new(IconName::Folder)
+                    .size(px(12.0))
+                    .text_color(self.accent),
+            )
+            .child(
+                div()
+                    .max_w(px(200.0))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(self.text)
+                    .child(self.name.clone()),
+            )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TemplateFilterMode {
@@ -52,6 +147,7 @@ pub enum TemplateRow {
     Template {
         id: SharedString,
         name: SharedString,
+        folder: SharedString,
         method: HttpMethod,
         is_pinned: bool,
         depth: usize,
@@ -246,6 +342,7 @@ pub fn build_template_rows(
             rows.push(TemplateRow::Template {
                 id: SharedString::from(tpl.id.clone()),
                 name: SharedString::from(tpl.name.clone()),
+                folder: SharedString::from(tpl.folder.clone()),
                 method: template_method(tpl),
                 is_pinned: tpl.is_pinned,
                 depth: node.depth + 1,
@@ -273,6 +370,7 @@ pub fn build_template_rows(
         rows.push(TemplateRow::Template {
             id: SharedString::from(tpl.id.clone()),
             name: SharedString::from(tpl.name.clone()),
+            folder: SharedString::from(""),
             method: template_method(tpl),
             is_pinned: tpl.is_pinned,
             depth: 0,
@@ -429,6 +527,21 @@ impl TemplatesPaneView {
                     .gap_1p5()
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.subtle_hover))
+                    .drag_over::<DraggedTemplate>(move |style, dragged, _, _| {
+                        if !dragged.is_pinned {
+                            style
+                                .bg(arc.space_accent_soft)
+                                .border_1()
+                                .border_color(arc.space_accent)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(|this, dragged: &DraggedTemplate, _, cx| {
+                        let _ = this.studio.update(cx, |studio, cx| {
+                            studio.pin_and_reorder_template(&dragged.id, None, cx);
+                        });
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.studio.update(cx, |studio, cx| {
                             studio.toggle_pinned_templates_group(cx);
@@ -489,9 +602,23 @@ impl TemplatesPaneView {
                 let id_unpin = id.clone();
                 let id_rename = id.clone();
                 let id_delete = id.clone();
+                let id_drag = id.clone();
+                let id_over = id.clone();
+                let id_drop = id.clone();
                 let name = name.clone();
+                let name_drag = name.clone();
                 let folder = folder.clone();
+                let folder_drag = folder.as_ref().map(|f| f.to_string()).unwrap_or_default();
+                let method_val = *method;
                 let m_color = method_color(*method, arc.is_dark);
+                let mono_ghost = mono_font.clone();
+                let payload = DraggedTemplate {
+                    id: id_drag.to_string(),
+                    name: name_drag.to_string(),
+                    method: method_val,
+                    folder: folder_drag,
+                    is_pinned: true,
+                };
 
                 h_flex()
                     .id(("tpl-row", idx))
@@ -508,6 +635,33 @@ impl TemplatesPaneView {
                     .when(is_hovered, |s| s.bg(palette.subtle_hover))
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
                         this.set_hovered_row(idx, hovered, cx);
+                    }))
+                    .on_drag(payload, move |dragged, _, _, cx| {
+                        cx.new(|_| DraggedTemplateGhost {
+                            name: SharedString::from(dragged.name.clone()),
+                            method: dragged.method,
+                            is_dark: arc.is_dark,
+                            bg: palette.modal_bg,
+                            border: palette.card_border,
+                            text: palette.text_primary,
+                            mono_font: mono_ghost.clone(),
+                        })
+                    })
+                    .drag_over::<DraggedTemplate>(move |style, dragged, _, _| {
+                        if dragged.id != id_over.as_ref() {
+                            style.border_t_2().border_color(arc.space_accent)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTemplate, _, cx| {
+                        let _ = this.studio.update(cx, |studio, cx| {
+                            studio.pin_and_reorder_template(
+                                &dragged.id,
+                                Some(id_drop.as_ref()),
+                                cx,
+                            );
+                        });
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let _ = this.studio.update(cx, |studio, cx| {
@@ -569,9 +723,15 @@ impl TemplatesPaneView {
             } => {
                 let path_toggle = path.clone();
                 let path_add = path.clone();
+                let path_drop_tpl = path.clone();
+                let path_over_folder = path.clone();
+                let path_drop_folder = path.clone();
                 let folder_id_rename = id.clone();
                 let folder_id_delete = id.clone();
+                let folder_id_drag = id.clone();
+                let folder_id_drop = id.clone();
                 let name = name.clone();
+                let name_drag = name.clone();
                 let count = count.clone();
                 let expanded = *expanded;
                 let can_delete = *can_delete;
@@ -591,6 +751,69 @@ impl TemplatesPaneView {
                     .when(is_hovered, |s| s.bg(palette.subtle_hover))
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
                         this.set_hovered_row(idx, hovered, cx);
+                    }))
+                    .when_some(folder_id_drag, |el, fid| {
+                        let payload = DraggedFolder {
+                            id: fid.to_string(),
+                            path: path.to_string(),
+                            name: name_drag.to_string(),
+                        };
+                        el.on_drag(payload, move |dragged, _, _, cx| {
+                            cx.new(|_| DraggedFolderGhost {
+                                name: SharedString::from(dragged.name.clone()),
+                                accent: arc.space_accent,
+                                bg: palette.modal_bg,
+                                border: palette.card_border,
+                                text: palette.text_primary,
+                            })
+                        })
+                    })
+                    .drag_over::<DraggedTemplate>(move |style, _, _, _| {
+                        style
+                            .bg(arc.space_accent_soft)
+                            .border_1()
+                            .border_color(arc.space_accent)
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTemplate, _, cx| {
+                        let _ = this.studio.update(cx, |studio, cx| {
+                            studio.move_template_to_folder(
+                                &dragged.id,
+                                path_drop_tpl.as_ref(),
+                                None,
+                                cx,
+                            );
+                        });
+                    }))
+                    .drag_over::<DraggedFolder>(move |style, dragged, _, _| {
+                        let target = path_over_folder.as_ref();
+                        let invalid = target == dragged.path
+                            || target.starts_with(&format!("{} / ", dragged.path));
+                        if !invalid {
+                            style
+                                .bg(arc.space_accent_soft)
+                                .border_1()
+                                .border_color(arc.space_accent)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedFolder, _, cx| {
+                        let target_path = path_drop_folder.as_ref();
+                        if target_path == dragged.path
+                            || target_path.starts_with(&format!("{} / ", dragged.path))
+                        {
+                            return;
+                        }
+                        let target_id = folder_id_drop.as_ref().map(|s| s.as_ref());
+                        let _ = this.studio.update(cx, |studio, cx| {
+                            studio.move_or_reorder_folder(
+                                &dragged.id,
+                                &dragged.path,
+                                target_id,
+                                target_path,
+                                cx,
+                            );
+                        });
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let _ = this.studio.update(cx, |studio, cx| {
@@ -742,6 +965,7 @@ impl TemplatesPaneView {
             TemplateRow::Template {
                 id,
                 name,
+                folder,
                 method,
                 is_pinned,
                 depth,
@@ -750,10 +974,21 @@ impl TemplatesPaneView {
                 let id_pin = id.clone();
                 let id_rename = id.clone();
                 let id_delete = id.clone();
+                let id_over = id.clone();
+                let id_drop = id.clone();
+                let folder_drop = folder.clone();
                 let name = name.clone();
                 let is_pinned = *is_pinned;
                 let left_pad = px(8.0 + (*depth as f32) * 14.0);
                 let m_color = method_color(*method, arc.is_dark);
+                let mono_ghost = mono_font.clone();
+                let payload = DraggedTemplate {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    method: *method,
+                    folder: folder.to_string(),
+                    is_pinned,
+                };
 
                 h_flex()
                     .id(("tpl-row", idx))
@@ -769,6 +1004,34 @@ impl TemplatesPaneView {
                     .when(is_hovered, |s| s.bg(palette.subtle_hover))
                     .on_hover(cx.listener(move |this, &hovered, _, cx| {
                         this.set_hovered_row(idx, hovered, cx);
+                    }))
+                    .on_drag(payload, move |dragged, _, _, cx| {
+                        cx.new(|_| DraggedTemplateGhost {
+                            name: SharedString::from(dragged.name.clone()),
+                            method: dragged.method,
+                            is_dark: arc.is_dark,
+                            bg: palette.modal_bg,
+                            border: palette.card_border,
+                            text: palette.text_primary,
+                            mono_font: mono_ghost.clone(),
+                        })
+                    })
+                    .drag_over::<DraggedTemplate>(move |style, dragged, _, _| {
+                        if dragged.id != id_over.as_ref() {
+                            style.border_t_2().border_color(arc.space_accent)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTemplate, _, cx| {
+                        let _ = this.studio.update(cx, |studio, cx| {
+                            studio.move_template_to_folder(
+                                &dragged.id,
+                                folder_drop.as_ref(),
+                                Some(id_drop.as_ref()),
+                                cx,
+                            );
+                        });
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let _ = this.studio.update(cx, |studio, cx| {
@@ -1198,38 +1461,105 @@ impl Render for TemplatesPaneView {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .px(px(6.0))
-                    .py(px(6.0))
+                    .pt(px(6.0))
+                    .pb(px(4.0))
+                    .gap(px(4.0))
                     .child(
-                        uniform_list(
-                            "templates-pane-list",
-                            row_count,
-                            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                                range
-                                    .map(|idx| {
-                                        let row = &this.rows[idx];
-                                        this.render_row(
-                                            idx,
-                                            row,
-                                            this.hovered_row == Some(idx),
-                                            arc,
-                                            palette,
-                                            &mono_font,
-                                            cx,
-                                        )
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .track_scroll(&self.scroll_handle)
-                        .size_full(),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                uniform_list(
+                                    "templates-pane-list",
+                                    row_count,
+                                    cx.processor(move |this, range: Range<usize>, _window, cx| {
+                                        range
+                                            .map(|idx| {
+                                                let row = &this.rows[idx];
+                                                this.render_row(
+                                                    idx,
+                                                    row,
+                                                    this.hovered_row == Some(idx),
+                                                    arc,
+                                                    palette,
+                                                    &mono_font,
+                                                    cx,
+                                                )
+                                            })
+                                            .collect()
+                                    }),
+                                )
+                                .track_scroll(&self.scroll_handle)
+                                .size_full(),
+                            )
+                            .child(Scrollbar::vertical(&self.scroll_handle)),
                     )
-                    .child(Scrollbar::vertical(&self.scroll_handle)),
+                    .child(
+                        h_flex()
+                            .id("tpl-root-drop-zone")
+                            .flex_shrink_0()
+                            .h(px(26.0))
+                            .w_full()
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(palette.text_muted.opacity(0.6))
+                            .drag_over::<DraggedTemplate>(move |style, dragged, _, _| {
+                                if !dragged.folder.is_empty() {
+                                    style
+                                        .bg(arc.space_accent_soft)
+                                        .border_1()
+                                        .border_color(arc.space_accent)
+                                        .text_color(arc.space_accent)
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_drop(cx.listener(|this, dragged: &DraggedTemplate, _, cx| {
+                                if !dragged.folder.is_empty() {
+                                    let _ = this.studio.update(cx, |studio, cx| {
+                                        studio.move_template_to_folder(&dragged.id, "", None, cx);
+                                    });
+                                }
+                            }))
+                            .drag_over::<DraggedFolder>(move |style, dragged, _, _| {
+                                if dragged.path.contains(" / ") {
+                                    style
+                                        .bg(arc.space_accent_soft)
+                                        .border_1()
+                                        .border_color(arc.space_accent)
+                                        .text_color(arc.space_accent)
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_drop(cx.listener(|this, dragged: &DraggedFolder, _, cx| {
+                                if dragged.path.contains(" / ") {
+                                    let _ = this.studio.update(cx, |studio, cx| {
+                                        studio.move_or_reorder_folder(
+                                            &dragged.id,
+                                            &dragged.path,
+                                            None,
+                                            "",
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }))
+                            .child("Drop here to move to root"),
+                    ),
             )
             .into_any_element()
     }

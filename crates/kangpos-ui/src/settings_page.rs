@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +22,7 @@ pub enum SettingsSection {
     #[default]
     Appearance,
     Requests,
+    Mcp,
     Updates,
     About,
 }
@@ -133,6 +134,17 @@ pub fn render_settings_page(
                         cx,
                     ))
                     .child(render_nav_item(
+                        "mcp",
+                        "MCP Server",
+                        IconName::Terminal,
+                        SettingsSection::Mcp,
+                        active_section == SettingsSection::Mcp,
+                        collapsed,
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                    .child(render_nav_item(
                         "updates",
                         "Updates",
                         IconName::CircleArrowDown,
@@ -176,6 +188,7 @@ pub fn render_settings_page(
                             SettingsSection::Requests => {
                                 render_requests_section(send_options, arc, palette, cx)
                             }
+                            SettingsSection::Mcp => render_mcp_section(arc, palette, cx),
                             SettingsSection::Updates => {
                                 render_updates_section(check_for_updates, update, palette, cx)
                             }
@@ -697,6 +710,265 @@ fn render_updates_section(
                             "Downloads are verified against the SHA-256 checksums published with each release. An update that fails verification is never installed.",
                         ),
                 ),
+        )
+        .into_any_element()
+}
+
+fn resolve_mcp_binary_path() -> (String, bool) {
+    let bin_name = if cfg!(windows) {
+        "kangpos-mcp.exe"
+    } else {
+        "kangpos-mcp"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(bin_name);
+        let exists = candidate.exists();
+        return (candidate.display().to_string(), exists);
+    }
+    (bin_name.to_string(), false)
+}
+
+fn build_mcp_config_json(command: &str, read_only: bool) -> String {
+    let mut server = serde_json::Map::new();
+    server.insert(
+        "command".to_string(),
+        serde_json::Value::String(command.to_string()),
+    );
+    if read_only {
+        server.insert("args".to_string(), serde_json::json!(["--read-only"]));
+    }
+    let root = serde_json::json!({
+        "mcpServers": {
+            "kangpos": server
+        }
+    });
+    serde_json::to_string_pretty(&root).unwrap_or_default()
+}
+
+fn render_mcp_section(
+    arc: ArcSpaceTheme,
+    palette: StudioPalette,
+    cx: &mut Context<KangPosView>,
+) -> AnyElement {
+    let (mcp_path, mcp_exists) = resolve_mcp_binary_path();
+    let config_json = build_mcp_config_json(&mcp_path, false);
+    let readonly_config_json = build_mcp_config_json(&mcp_path, true);
+    let path_for_copy = mcp_path.clone();
+    let config_for_copy = config_json.clone();
+    let readonly_for_copy = readonly_config_json.clone();
+
+    div()
+        .id("settings-mcp-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .child(
+            v_flex()
+                .max_w(px(640.0))
+                .gap(px(18.0))
+                .pb_6()
+                .child(
+                    v_flex()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child("MCP Server"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(
+                                    "Connect AI coding agents (Claude, Codex, Cursor, T3 Code) directly to your local KangPos workspaces over stdio.",
+                                ),
+                        ),
+                )
+        .child(
+            v_flex()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(palette.card_border)
+                .gap(px(10.0))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_secondary)
+                                        .child("Server Binary"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .px(px(7.0))
+                                        .h(px(20.0))
+                                        .rounded(px(999.0))
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .bg(if mcp_exists {
+                                            arc.space_accent_soft
+                                        } else {
+                                            palette.subtle_hover
+                                        })
+                                        .child(
+                                            Icon::new(if mcp_exists {
+                                                IconName::CircleCheck
+                                            } else {
+                                                IconName::CircleAlert
+                                            })
+                                            .size(px(11.0))
+                                            .text_color(if mcp_exists {
+                                                arc.space_accent
+                                            } else {
+                                                palette.text_muted
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(if mcp_exists {
+                                                    arc.space_accent
+                                                } else {
+                                                    palette.text_muted
+                                                })
+                                                .child(if mcp_exists {
+                                                    "Ready"
+                                                } else {
+                                                    "Not found beside app"
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Button::new("mcp-copy-path")
+                                .outline()
+                                .small()
+                                .icon(Icon::new(IconName::Copy).size(px(12.0)))
+                                .label("Copy Binary Path")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_to_clipboard(
+                                        &path_for_copy,
+                                        "Copied MCP binary path",
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(arc.canvas_surface)
+                        .border_1()
+                        .border_color(palette.hairline_subtle)
+                        .font_family(SharedString::from("Consolas"))
+                        .text_size(px(11.5))
+                        .text_color(palette.text_primary)
+                        .child(SharedString::from(mcp_path)),
+                ),
+        )
+        .child(
+            v_flex()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(palette.card_border)
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_secondary)
+                        .child("Client Configuration JSON"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(arc.canvas_surface)
+                        .border_1()
+                        .border_color(palette.hairline_subtle)
+                        .font_family(SharedString::from("Consolas"))
+                        .text_size(px(11.5))
+                        .text_color(palette.text_primary)
+                        .child(SharedString::from(config_json)),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.0))
+                        .child(
+                            Button::new("mcp-copy-config")
+                                .primary()
+                                .small()
+                                .icon(Icon::new(IconName::Copy).size(px(12.0)))
+                                .label("Copy Config JSON")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_to_clipboard(
+                                        &config_for_copy,
+                                        "Copied MCP config JSON",
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("mcp-copy-readonly-config")
+                                .outline()
+                                .small()
+                                .icon(Icon::new(IconName::Shield).size(px(12.0)))
+                                .label("Copy Read-Only Config")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_text_to_clipboard(
+                                        &readonly_for_copy,
+                                        "Copied read-only MCP config",
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            v_flex()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(palette.card_bg)
+                .border_1()
+                .border_color(palette.card_border)
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_secondary)
+                        .child("Capabilities"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(
+                            "Agents can inspect spaces, folders, templates, history, and environments (with secret values masked), author and reorganize templates & folders, import cURL or OpenAPI/Postman specs, and execute requests with live UI sync and YAML folder sync.",
+                        ),
+                ),
+        ),
         )
         .into_any_element()
 }
