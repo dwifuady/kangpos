@@ -14,9 +14,9 @@ use kangpos_core::request::{format_bytes, format_duration, pretty_format_json};
 use kangpos_core::storage::{HistoryEntry, HistoryStatusFilter};
 use kangpos_core::{HttpMethod, StoredResponse};
 
-use crate::motion::animate_page_enter;
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette, method_color, status_color};
+use studio_shell::motion::animate_page_enter;
 
 pub struct HistoryPageState {
     pub search_input: Entity<InputState>,

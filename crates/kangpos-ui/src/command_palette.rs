@@ -1,15 +1,15 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::theme::ActiveTheme as _;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use kangpos_core::{HttpMethod, ThemePreference};
+use studio_shell::palette::{PaletteShellProps, render_palette_shell, score_palette_match};
 
-use crate::motion::animate_card_enter;
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette, method_color, parse_hex_color};
 
@@ -129,32 +129,12 @@ pub struct PaletteSnapshot {
 }
 
 fn score_item(query_lower: &str, item: &PaletteItem) -> Option<i32> {
-    if query_lower.is_empty() {
-        return Some(100);
-    }
-    let title = item.title.to_ascii_lowercase();
-    let sub = item
-        .subtitle
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let kw = item.keywords.to_ascii_lowercase();
-
-    if title == query_lower {
-        return Some(1000);
-    }
-    if title.starts_with(query_lower) {
-        return Some(750);
-    }
-    if title.contains(query_lower) {
-        return Some(500);
-    }
-    let combined = format!("{title} {sub} {kw}");
-    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
-    if tokens.iter().all(|tok| combined.contains(tok)) {
-        return Some(350);
-    }
-    None
+    score_palette_match(
+        query_lower,
+        &item.title,
+        item.subtitle.as_deref(),
+        &item.keywords,
+    )
 }
 
 pub fn build_palette_items(
@@ -640,122 +620,50 @@ pub fn render_command_palette(
     }
 
     let item_count = items.len();
+    let entity_keys = cx.entity().downgrade();
+    let entity_dismiss = cx.entity().downgrade();
 
-    div()
-        .id("palette-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.42))
-        .flex()
-        .justify_center()
-        .pt(px(72.0))
-        .occlude()
-        .on_key_down(
-            cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                if item_count == 0 {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        this.step_palette_selection(1, item_count, cx);
-                    }
-                    "up" => {
-                        this.step_palette_selection(-1, item_count, cx);
-                    }
-                    _ => {}
-                }
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
+    render_palette_shell(
+        PaletteShellProps {
+            backdrop_id: "palette-backdrop".into(),
+            card_id: "palette-card".into(),
+            enter_id: "palette-card-enter".into(),
+            scroll_id: "palette-results-scroll".into(),
+            icon: match mode {
+                PaletteMode::NewTab => IconName::Plus,
+                PaletteMode::Commands => IconName::Search,
+            },
+            width: 580.0,
+            max_height: 460.0,
+            top_padding: 72.0,
+            empty_text: "No matching templates or commands.".into(),
+            footer_left: "↑↓ Navigate · Enter Select · Esc Close".into(),
+            footer_right: match mode {
+                PaletteMode::NewTab => "New Tab Picker",
+                PaletteMode::Commands => "Command Palette",
+            }
+            .into(),
+        },
+        Some(input),
+        scroll_handle,
+        None,
+        rows,
+        arc,
+        palette,
+        move |event, _, cx| {
+            if item_count == 0 {
+                return;
+            }
+            let _ = entity_keys.update(cx, |this, cx| match event.keystroke.key.as_str() {
+                "down" => this.step_palette_selection(1, item_count, cx),
+                "up" => this.step_palette_selection(-1, item_count, cx),
+                _ => {}
+            });
+        },
+        move |_, window, cx| {
+            let _ = entity_dismiss.update(cx, |this, cx| {
                 this.close_command_palette(window, cx);
-            }),
-        )
-        .child(animate_card_enter(
-            v_flex()
-                .id("palette-card")
-                .w(px(580.0))
-                .max_h(px(460.0))
-                .rounded(px(14.0))
-                .bg(arc.palette_bg)
-                .border_1()
-                .border_color(arc.palette_border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    h_flex()
-                        .h(px(46.0))
-                        .px(px(14.0))
-                        .border_b_1()
-                        .border_color(palette.hairline)
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            Icon::new(match mode {
-                                PaletteMode::NewTab => IconName::Plus,
-                                PaletteMode::Commands => IconName::Search,
-                            })
-                            .size(px(15.0))
-                            .text_color(arc.space_accent),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(input).appearance(false).bordered(false)),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(arc.palette_kbd_bg)
-                                .text_size(px(10.0))
-                                .text_color(palette.text_muted)
-                                .child("Esc"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("palette-results-scroll")
-                        .flex_1()
-                        .min_h(px(80.0))
-                        .overflow_y_scroll()
-                        .track_scroll(scroll_handle)
-                        .p(px(6.0))
-                        .child(if rows.is_empty() {
-                            div()
-                                .py(px(28.0))
-                                .flex()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(palette.text_muted)
-                                .child("No matching templates or commands.")
-                                .into_any_element()
-                        } else {
-                            v_flex().gap(px(1.0)).children(rows).into_any_element()
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .h(px(30.0))
-                        .px(px(14.0))
-                        .border_t_1()
-                        .border_color(palette.hairline_subtle)
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_muted)
-                        .child("↑↓ Navigate · Enter Select · Esc Close")
-                        .child(match mode {
-                            PaletteMode::NewTab => "New Tab Picker",
-                            PaletteMode::Commands => "Command Palette",
-                        }),
-                ),
-            "palette-card-enter",
-            -10.0,
-        ))
-        .into_any_element()
+            });
+        },
+    )
 }

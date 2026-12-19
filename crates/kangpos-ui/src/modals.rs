@@ -14,46 +14,13 @@ use kangpos_core::sync::SyncStatus;
 use kangpos_core::{EnvVariable, SPACE_COLORS, env_variables_from_value};
 
 use crate::completion::filter_folder_suggestions;
-use crate::motion::animate_card_enter;
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette, parse_hex_color};
-
-pub const WORKSPACE_ICONS: &[(&str, &str, IconName)] = &[
-    ("globe", "API / Globe", IconName::Globe),
-    ("zap", "Fast", IconName::Zap),
-    ("rocket", "Launch", IconName::Rocket),
-    ("server", "Server", IconName::Server),
-    ("cloud", "Cloud", IconName::Cloud),
-    ("layers", "Layers", IconName::Layers),
-    ("code", "Code", IconName::Code),
-    ("terminal", "Terminal", IconName::Terminal),
-    ("box", "Container", IconName::Box),
-    ("shield", "Shield", IconName::Shield),
-    ("key", "Key", IconName::Key),
-    ("flame", "Production", IconName::Flame),
-    ("star", "Star", IconName::Star),
-    ("briefcase", "Work", IconName::Briefcase),
-    ("building", "Enterprise", IconName::Building),
-    ("database", "Database", IconName::Database),
-];
-
-pub fn workspace_icon_name(icon: Option<&str>) -> Option<IconName> {
-    let key = icon?.trim();
-    if key.is_empty() {
-        return None;
-    }
-    WORKSPACE_ICONS
-        .iter()
-        .find(|(id, _, _)| id.eq_ignore_ascii_case(key))
-        .map(|(_, _, name)| *name)
-}
+use studio_shell::motion::animate_card_enter;
+pub use studio_shell::rail::{WORKSPACE_ICONS, workspace_icon_name};
 
 pub fn workspace_monogram(name: &str) -> String {
-    name.trim()
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "K".to_string())
+    studio_core::workspace_monogram(name, "K")
 }
 
 // ---------------------------------------------------------------------------

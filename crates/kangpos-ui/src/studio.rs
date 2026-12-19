@@ -65,15 +65,12 @@ use crate::completion::{
 use crate::history_page::{HistoryPageState, render_history_page};
 use crate::image_viewer::{
     ImageBackdrop, ImageViewMode, ImageViewerState, decode_image_bytes, suggest_image_filename,
+    to_preview_image_kind,
 };
 use crate::modals::{
     EnvModalState, EnvVarRowInputs, ImportModalState, PromptModalKind, PromptModalState,
     SpaceModalState, render_env_modal, render_import_modal, render_prompt_modal,
     render_space_modal, workspace_icon_name, workspace_monogram,
-};
-use crate::motion::{
-    DRAWER_ENTER_MS, SPACE_SWITCH_MS, TAB_SWITCH_MS, animate_drawer_enter,
-    apply_animation_preference, is_animating, sample_oneshot,
 };
 use crate::pdf_viewer::{
     MAX_CONTINUOUS_PAGES, PdfPageMode, PdfViewerState, parse_and_render_pdf, suggest_pdf_filename,
@@ -90,17 +87,24 @@ use crate::templates_pane::{
     TemplateFilterMode, TemplateRow, TemplatesPaneSync, TemplatesPaneView, build_template_rows,
     default_new_template_request,
 };
+use studio_shell::frame::{render_rounded_canvas, render_subpage_frame};
+use studio_shell::motion::{
+    SPACE_SWITCH_MS, TAB_SWITCH_MS, animate_drawer_enter, apply_animation_preference, is_animating,
+    sample_oneshot,
+};
+use studio_shell::rail::{
+    RAIL_PEEK_CLOSE_DELAY_MS, RAIL_PEEK_OPEN_DELAY_MS, RailPeekEffect, RailPeekRender,
+    RailPeekState, SpaceSwipeGesture, ensure_index_in_footer_window, footer_space_window,
+    render_rail_container, render_rail_peek_trigger,
+};
+use studio_shell::window::render_arc_studio_top_chrome;
+
 use crate::theme::{
     ArcSpaceTheme, StudioPalette, apply_kangpos_theme, method_color, parse_hex_color,
 };
-use crate::update_banner::{UpdateState, render_update_banner};
-use crate::window_title_bar::{render_app_title_bar, render_arc_studio_top_chrome};
+use crate::update_banner::{UpdateState, new_update_state, render_update_banner};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
-const ARC_RAIL_WIDTH: f32 = 248.0;
-const ARC_FRAME_INSET: f32 = 8.0;
-const ARC_CANVAS_RADIUS: f32 = 12.0;
-const FOOTER_MAX_WORKSPACES: usize = 4;
 
 actions!(
     kangpos,
@@ -184,15 +188,6 @@ impl Render for DragGhostView {
                     .child(self.label.clone()),
             )
     }
-}
-
-fn footer_space_window(total: usize, offset: usize) -> (usize, usize) {
-    if total <= FOOTER_MAX_WORKSPACES {
-        return (0, total);
-    }
-    let max_start = total - FOOTER_MAX_WORKSPACES;
-    let start = offset.min(max_start);
-    (start, start + FOOTER_MAX_WORKSPACES)
 }
 
 pub struct KangPosView {
@@ -312,6 +307,8 @@ pub struct KangPosView {
 
     // Animation counters & status notice
     rail_toggle_gen: u64,
+    rail_peek: RailPeekState,
+    space_swipe: SpaceSwipeGesture,
     space_switch_gen: u64,
     space_switch_dir: f32,
     tab_switch_gen: u64,
@@ -354,7 +351,7 @@ impl KangPosView {
             .parent()
             .map(|p| p.join("updates"))
             .unwrap_or_else(|| std::env::temp_dir().join("kangpos-updates"));
-        let update = UpdateState::new(updates_root);
+        let update = new_update_state(updates_root);
         let send_options = app_state
             .get("send_options")
             .and_then(|v| serde_json::from_value::<SendOptions>(v.clone()).ok())
@@ -729,6 +726,8 @@ impl KangPosView {
             rename_tab_input,
             _rename_tab_sub,
             rail_toggle_gen: 0,
+            rail_peek: RailPeekState::default(),
+            space_swipe: SpaceSwipeGesture::default(),
             space_switch_gen: 0,
             space_switch_dir: 1.0,
             tab_switch_gen: 0,
@@ -1769,9 +1768,152 @@ impl KangPosView {
         self.rail_open = !self.rail_open;
         if self.rail_open {
             self.rail_toggle_gen = self.rail_toggle_gen.wrapping_add(1);
+            self.rail_peek.reset_for_docked();
+        } else {
+            self.rail_peek.on_rail_hidden(std::time::Instant::now());
         }
         let _ = self.db.set_app_state("rail_open", &json!(self.rail_open));
         cx.notify();
+    }
+
+    fn can_peek_rail(&self) -> bool {
+        !self.rail_open
+            && self.settings_page.is_none()
+            && self.history_page.is_none()
+            && !self.palette_open
+            && self.env_modal.is_none()
+            && self.space_modal.is_none()
+            && self.prompt_modal.is_none()
+            && self.import_modal.is_none()
+    }
+
+    fn is_rail_peek_held(&self) -> bool {
+        self.workspace_dropdown_open
+            || self.env_dropdown_open
+            || self.renaming_tab_id.is_some()
+            || self.palette_open
+            || self.env_modal.is_some()
+            || self.space_modal.is_some()
+            || self.prompt_modal.is_some()
+            || self.import_modal.is_some()
+    }
+
+    fn apply_rail_peek_effect(&mut self, effect: RailPeekEffect, cx: &mut Context<Self>) {
+        match effect {
+            RailPeekEffect::None => {}
+            RailPeekEffect::OpenNow => {
+                if self.rail_peek.open() {
+                    cx.notify();
+                }
+            }
+            RailPeekEffect::ScheduleOpen(token) => {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(RAIL_PEEK_OPEN_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let can_peek = this.can_peek_rail();
+                        if this.rail_peek.on_open_timer_fired(token, can_peek)
+                            && this.rail_peek.open()
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            RailPeekEffect::ScheduleClose(token) => {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(RAIL_PEEK_CLOSE_DELAY_MS))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let held = this.is_rail_peek_held();
+                        if this.rail_peek.on_close_timer_fired(token, held)
+                            && this.rail_peek.dismiss(false)
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn handle_rail_peek_trigger_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let effect = if hovered {
+            self.rail_peek.on_trigger_enter(self.can_peek_rail(), now)
+        } else {
+            self.rail_peek.on_trigger_exit(self.is_rail_peek_held())
+        };
+        self.apply_rail_peek_effect(effect, cx);
+    }
+
+    fn handle_rail_peek_trigger_move(&mut self, cx: &mut Context<Self>) {
+        let effect = self
+            .rail_peek
+            .on_trigger_move(self.can_peek_rail(), std::time::Instant::now());
+        self.apply_rail_peek_effect(effect, cx);
+    }
+
+    fn handle_rail_peek_surface_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let effect = if hovered {
+            self.rail_peek.on_rail_enter(self.can_peek_rail())
+        } else {
+            self.rail_peek.on_rail_exit(self.is_rail_peek_held())
+        };
+        self.apply_rail_peek_effect(effect, cx);
+    }
+
+    fn handle_rail_peek_surface_move(&mut self, cx: &mut Context<Self>) {
+        self.rail_peek.on_rail_move();
+        if !self.rail_peek.is_open() && self.can_peek_rail() {
+            let effect = self
+                .rail_peek
+                .on_trigger_move(true, std::time::Instant::now());
+            self.apply_rail_peek_effect(effect, cx);
+        }
+    }
+
+    fn handle_rail_peek_outside_press(&mut self, cx: &mut Context<Self>) {
+        if !self.is_rail_peek_held() && self.rail_peek.dismiss(false) {
+            cx.notify();
+        }
+    }
+
+    fn cycle_space(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces.len() < 2 {
+            return;
+        }
+        let current = self
+            .spaces
+            .iter()
+            .position(|s| s.id == self.active_space_id)
+            .unwrap_or(0);
+        let len = self.spaces.len() as isize;
+        let next = (current as isize + dir).rem_euclid(len) as usize;
+        if next == current {
+            return;
+        }
+        ensure_index_in_footer_window(self.spaces.len(), next, &mut self.footer_space_offset);
+        let target_id = self.spaces[next].id.clone();
+        self.switch_space(target_id, window, cx);
+    }
+
+    fn handle_space_swipe_scroll(
+        &mut self,
+        event: &gpui_kit::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dir) = self
+            .space_swipe
+            .on_scroll_event(event, std::time::Instant::now())
+        {
+            self.cycle_space(dir, window, cx);
+        }
     }
 
     pub fn toggle_pinned_templates_group(&mut self, cx: &mut Context<Self>) {
@@ -3661,7 +3803,7 @@ impl KangPosView {
         let Some(bytes) = resp.body_bytes() else {
             let mut state = ImageViewerState::new(
                 generation,
-                kind,
+                to_preview_image_kind(kind),
                 content_type,
                 Vec::new(),
                 filename,
@@ -3675,7 +3817,7 @@ impl KangPosView {
 
         let state = ImageViewerState::new(
             generation,
-            kind,
+            to_preview_image_kind(kind),
             content_type.clone(),
             bytes,
             filename,
@@ -4670,8 +4812,10 @@ impl KangPosView {
 
     // ---- Rendering helpers ----
 
+    #[allow(clippy::too_many_arguments)]
     fn render_left_rail(
         &self,
+        overlay: Option<RailPeekRender>,
         active_space: Option<&Space>,
         active_tab: Option<&Tab>,
         arc: ArcSpaceTheme,
@@ -4701,18 +4845,6 @@ impl KangPosView {
         let can_page_left = footer_start > 0;
         let can_page_right = footer_end < self.spaces.len();
 
-        let rail_anim = if self.rail_toggle_gen > 0 {
-            let mv = sample_oneshot(
-                "rail-open",
-                self.rail_toggle_gen,
-                DRAWER_ENTER_MS,
-                window,
-                cx,
-            );
-            is_animating(mv.status).then_some(mv.value)
-        } else {
-            None
-        };
         let space_rail_anim = if self.space_switch_gen > 0 {
             let mv = sample_oneshot(
                 "space-rail",
@@ -4729,355 +4861,302 @@ impl KangPosView {
         let pinned_tabs: Vec<&Tab> = self.tabs.iter().filter(|t| t.is_pinned).collect();
         let unpinned_tabs: Vec<&Tab> = self.tabs.iter().filter(|t| !t.is_pinned).collect();
 
-        v_flex()
-            .id("rail-docked")
-            .w(px(ARC_RAIL_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .bg(transparent_black())
-            .when_some(rail_anim, |el, delta| {
-                el.left(px(-14.0 * (1.0 - delta)))
-                    .opacity(0.2 + 0.8 * delta)
-            })
-            // Top bar: rail toggle, search/palette, drag spacer
-            .child(
-                h_flex()
-                    .h(px(36.0))
-                    .px(px(10.0))
-                    .when(is_macos, |el| el.pl(px(74.0)))
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("arc-rail-toggle")
-                            .size(px(28.0))
-                            .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(arc.tab_hover_bg))
-                            .active(|s| s.bg(arc.dock_active_bg))
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_rail(cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::PanelLeftClose)
-                                    .size(px(15.0))
-                                    .text_color(arc.chrome_text_secondary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("arc-rail-command-btn")
-                            .size(px(28.0))
-                            .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(arc.tab_hover_bg))
-                            .active(|s| s.bg(arc.dock_active_bg))
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_command_palette(PaletteMode::Commands, window, cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .size(px(14.0))
-                                    .text_color(arc.chrome_text_secondary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("arc-rail-drag-spacer")
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag)
-                            .when(is_macos, |el| {
-                                el.on_double_click(|_, window, _| window.titlebar_double_click())
-                            })
-                            .when(is_linux, |el| {
-                                el.on_double_click(|_, window, _| window.zoom_window())
-                            }),
-                    ),
-            )
-            // Recessed Environment pill + Templates Pane toggle button (Larik's Schema toggle slot!)
-            .child(
-                div().px(px(10.0)).pb(px(8.0)).pt(px(2.0)).child(
-                    h_flex()
-                        .id("rail-env-selector")
-                        .w_full()
-                        .h(px(34.0))
-                        .pl(px(10.0))
-                        .pr(px(6.0))
-                        .rounded(px(10.0))
-                        .bg(if self.env_dropdown_open {
-                            arc.url_bar_hover
-                        } else {
-                            arc.url_bar_bg
-                        })
-                        .border_1()
-                        .border_color(arc.url_bar_border)
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(arc.url_bar_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.env_dropdown_open = !this.env_dropdown_open;
-                            this.workspace_dropdown_open = false;
-                            cx.notify();
-                        }))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .size(px(6.5))
-                                        .rounded_full()
-                                        .bg(env_dot),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(if active_env.is_some() {
-                                            arc.chrome_text
-                                        } else {
-                                            arc.chrome_text_secondary
-                                        })
-                                        .truncate()
-                                        .child(env_label),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .id("rail-templates-toggle")
-                                        .size(px(24.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .when(self.templates_pane_open, |d| {
-                                            d.bg(arc.dock_active_bg)
-                                        })
-                                        .hover(|s| s.bg(arc.tab_hover_bg))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_templates_pane(cx);
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::Layers).size(px(13.0)).text_color(
-                                                if self.templates_pane_open {
-                                                    arc.space_accent
-                                                } else {
-                                                    arc.chrome_text_muted
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(18.0))
-                                        .h(px(24.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            Icon::new(IconName::ChevronDown)
-                                                .size(px(11.5))
-                                                .text_color(arc.chrome_text_muted),
-                                        ),
-                                ),
-                        ),
-                ),
-            )
-            // Workspace header row
-            .child(
-                div().px(px(10.0)).pb(px(4.0)).child(
-                    h_flex()
-                        .id("rail-workspace-switcher")
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(8.0))
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .when(self.workspace_dropdown_open, |el| el.bg(arc.tab_hover_bg))
-                        .hover(|s| s.bg(arc.tab_hover_bg))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspace_dropdown_open = !this.workspace_dropdown_open;
-                            this.env_dropdown_open = false;
-                            cx.notify();
-                        }))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .size(px(18.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(5.0))
-                                        .bg(arc.tab_hover_bg)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.0))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(arc.chrome_text_secondary)
-                                        .child(match space_icon {
-                                            Some(icon) => Icon::new(icon)
-                                                .size(px(11.0))
-                                                .text_color(arc.chrome_text_secondary)
-                                                .into_any_element(),
-                                            None => space_initial.into_any_element(),
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(arc.chrome_text_secondary)
-                                        .truncate()
-                                        .child(space_name),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap(px(4.0))
-                                .when(active_space.is_some_and(|s| s.sync_dir.is_some()), |row| {
-                                    row.child(
-                                        Icon::new(IconName::Link)
-                                            .size(px(11.0))
-                                            .text_color(arc.space_accent),
-                                    )
-                                })
-                                .child(
-                                    Icon::new(IconName::Ellipsis)
-                                        .size(px(13.0))
-                                        .text_color(arc.chrome_text_muted),
-                                ),
-                        ),
-                ),
-            )
-            // Pinned open tabs band (if any)
-            .when(!pinned_tabs.is_empty(), |col| {
-                col.child(
+        let entity_scroll = cx.entity().downgrade();
+        let entity_hover = cx.entity().downgrade();
+        let entity_move = cx.entity().downgrade();
+        let entity_out = cx.entity().downgrade();
+        let is_overlay = overlay.is_some();
+
+        render_rail_container(
+            overlay,
+            self.rail_toggle_gen,
+            arc,
+            window,
+            cx,
+            move |event, window, cx| {
+                let _ = entity_scroll.update(cx, |this, cx| {
+                    this.handle_space_swipe_scroll(event, window, cx);
+                });
+            },
+            move |&hovered, _, cx| {
+                let _ = entity_hover.update(cx, |this, cx| {
+                    this.handle_rail_peek_surface_hover(hovered, cx);
+                });
+            },
+            move |_, _, cx| {
+                let _ = entity_move.update(cx, |this, cx| {
+                    this.handle_rail_peek_surface_move(cx);
+                });
+            },
+            move |_, _, cx| {
+                let _ = entity_out.update(cx, |this, cx| {
+                    this.handle_rail_peek_outside_press(cx);
+                });
+            },
+        )
+        // Top bar: rail toggle, search/palette, drag spacer
+        .child(
+            h_flex()
+                .h(px(36.0))
+                .px(px(10.0))
+                .when(is_macos && !is_overlay, |el| el.pl(px(74.0)))
+                .items_center()
+                .gap(px(4.0))
+                .child(
                     div()
-                        .id("rail-pinned-tabs")
-                        .max_h(px(180.0))
-                        .overflow_y_scroll()
-                        .px(px(10.0))
-                        .pb(px(4.0))
-                        .child(v_flex().gap(px(2.0)).children(pinned_tabs.into_iter().map(
-                            |tab| {
-                                self.render_tab_row(
-                                    tab,
-                                    active_tab.is_some_and(|a| a.id == tab.id),
-                                    arc,
-                                    palette,
-                                    cx,
-                                )
-                            },
-                        ))),
+                        .id("arc-rail-toggle")
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(arc.tab_hover_bg))
+                        .active(|s| s.bg(arc.dock_active_bg))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_rail(cx);
+                        }))
+                        .child(
+                            Icon::new(if is_overlay {
+                                IconName::PanelLeftOpen
+                            } else {
+                                IconName::PanelLeftClose
+                            })
+                            .size(px(15.0))
+                            .text_color(arc.chrome_text_secondary),
+                        ),
                 )
-            })
-            // Divider
-            .child(
-                div()
-                    .px(px(14.0))
-                    .py(px(5.0))
-                    .child(div().w_full().h(px(1.0)).bg(arc.chrome_divider)),
-            )
-            // New Tab row (Ctrl+T)
-            .child(
+                .child(
+                    div()
+                        .id("arc-rail-command-btn")
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(arc.tab_hover_bg))
+                        .active(|s| s.bg(arc.dock_active_bg))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_command_palette(PaletteMode::Commands, window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(14.0))
+                                .text_color(arc.chrome_text_secondary),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("arc-rail-drag-spacer")
+                        .flex_1()
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .when(is_macos, |el| {
+                            el.on_double_click(|_, window, _| window.titlebar_double_click())
+                        })
+                        .when(is_linux, |el| {
+                            el.on_double_click(|_, window, _| window.zoom_window())
+                        }),
+                ),
+        )
+        // Recessed Environment pill + Templates Pane toggle button (Larik's Schema toggle slot!)
+        .child(
+            div().px(px(10.0)).pb(px(8.0)).pt(px(2.0)).child(
                 h_flex()
-                    .id("rail-new-tab-row")
-                    .group("arc-new-tab")
+                    .id("rail-env-selector")
+                    .w_full()
                     .h(px(34.0))
-                    .mx(px(10.0))
-                    .mb(px(2.0))
-                    .px(px(10.0))
-                    .rounded(px(9.0))
+                    .pl(px(10.0))
+                    .pr(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(if self.env_dropdown_open {
+                        arc.url_bar_hover
+                    } else {
+                        arc.url_bar_bg
+                    })
+                    .border_1()
+                    .border_color(arc.url_bar_border)
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(arc.tab_hover_bg))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_command_palette(PaletteMode::NewTab, window, cx);
+                    .hover(|s| s.bg(arc.url_bar_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.env_dropdown_open = !this.env_dropdown_open;
+                        this.workspace_dropdown_open = false;
+                        cx.notify();
                     }))
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                Icon::new(IconName::Plus)
-                                    .size(px(14.0))
-                                    .text_color(arc.chrome_text_muted),
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(6.5))
+                                    .rounded_full()
+                                    .bg(env_dot),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.5))
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(arc.chrome_text_secondary)
-                                    .child("New Tab"),
+                                    .text_color(if active_env.is_some() {
+                                        arc.chrome_text
+                                    } else {
+                                        arc.chrome_text_secondary
+                                    })
+                                    .truncate()
+                                    .child(env_label),
                             ),
                     )
                     .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(arc.chrome_text_muted)
-                            .opacity(0.0)
-                            .group_hover("arc-new-tab", |s| s.opacity(1.0))
-                            .child("Ctrl+T"),
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("rail-templates-toggle")
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(self.templates_pane_open, |d| d.bg(arc.dock_active_bg))
+                                    .hover(|s| s.bg(arc.tab_hover_bg))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_templates_pane(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Layers).size(px(13.0)).text_color(
+                                        if self.templates_pane_open {
+                                            arc.space_accent
+                                        } else {
+                                            arc.chrome_text_muted
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(24.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.5))
+                                            .text_color(arc.chrome_text_muted),
+                                    ),
+                            ),
                     ),
-            )
-            // Open Tabs list
-            .child(
+            ),
+        )
+        // Workspace header row
+        .child(
+            div().px(px(10.0)).pb(px(4.0)).child(
+                h_flex()
+                    .id("rail-workspace-switcher")
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .when(self.workspace_dropdown_open, |el| el.bg(arc.tab_hover_bg))
+                    .hover(|s| s.bg(arc.tab_hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.workspace_dropdown_open = !this.workspace_dropdown_open;
+                        this.env_dropdown_open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(5.0))
+                                    .bg(arc.tab_hover_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(arc.chrome_text_secondary)
+                                    .child(match space_icon {
+                                        Some(icon) => Icon::new(icon)
+                                            .size(px(11.0))
+                                            .text_color(arc.chrome_text_secondary)
+                                            .into_any_element(),
+                                        None => space_initial.into_any_element(),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(arc.chrome_text_secondary)
+                                    .truncate()
+                                    .child(space_name),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(active_space.is_some_and(|s| s.sync_dir.is_some()), |row| {
+                                row.child(
+                                    Icon::new(IconName::Link)
+                                        .size(px(11.0))
+                                        .text_color(arc.space_accent),
+                                )
+                            })
+                            .child(
+                                Icon::new(IconName::Ellipsis)
+                                    .size(px(13.0))
+                                    .text_color(arc.chrome_text_muted),
+                            ),
+                    ),
+            ),
+        )
+        // Pinned open tabs band (if any)
+        .when(!pinned_tabs.is_empty(), |col| {
+            col.child(
                 div()
-                    .id("rail-tabs-scroll")
-                    .flex_1()
-                    .min_h_0()
+                    .id("rail-pinned-tabs")
+                    .max_h(px(180.0))
                     .overflow_y_scroll()
                     .px(px(10.0))
-                    .pb(px(8.0))
+                    .pb(px(4.0))
                     .child(
                         v_flex()
                             .gap(px(2.0))
-                            .when_some(space_rail_anim, |list, (delta, dir)| {
-                                list.left(px(dir * 10.0 * (1.0 - delta)))
-                                    .opacity(0.3 + 0.7 * delta)
-                            })
-                            .children(unpinned_tabs.into_iter().map(|tab| {
+                            .children(pinned_tabs.into_iter().map(|tab| {
                                 self.render_tab_row(
                                     tab,
                                     active_tab.is_some_and(|a| a.id == tab.id),
@@ -5088,219 +5167,295 @@ impl KangPosView {
                             })),
                     ),
             )
-            // Footer: Settings + History | Space Chips | Import
-            .child(
-                h_flex()
-                    .h(px(44.0))
-                    .px(px(10.0))
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
+        })
+        // Divider
+        .child(
+            div()
+                .px(px(14.0))
+                .py(px(5.0))
+                .child(div().w_full().h(px(1.0)).bg(arc.chrome_divider)),
+        )
+        // New Tab row (Ctrl+T)
+        .child(
+            h_flex()
+                .id("rail-new-tab-row")
+                .group("arc-new-tab")
+                .h(px(34.0))
+                .mx(px(10.0))
+                .mb(px(2.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .hover(|s| s.bg(arc.tab_hover_bg))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_command_palette(PaletteMode::NewTab, window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Icon::new(IconName::Plus)
+                                .size(px(14.0))
+                                .text_color(arc.chrome_text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(arc.chrome_text_secondary)
+                                .child("New Tab"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(arc.chrome_text_muted)
+                        .opacity(0.0)
+                        .group_hover("arc-new-tab", |s| s.opacity(1.0))
+                        .child("Ctrl+T"),
+                ),
+        )
+        // Open Tabs list
+        .child(
+            div()
+                .id("rail-tabs-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(10.0))
+                .pb(px(8.0))
+                .child(
+                    v_flex()
+                        .gap(px(2.0))
+                        .when_some(space_rail_anim, |list, (delta, dir)| {
+                            list.left(px(dir * 10.0 * (1.0 - delta)))
+                                .opacity(0.3 + 0.7 * delta)
+                        })
+                        .children(unpinned_tabs.into_iter().map(|tab| {
+                            self.render_tab_row(
+                                tab,
+                                active_tab.is_some_and(|a| a.id == tab.id),
+                                arc,
+                                palette,
+                                cx,
+                            )
+                        })),
+                ),
+        )
+        // Footer: Settings + History | Space Chips | Import
+        .child(
+            h_flex()
+                .h(px(44.0))
+                .px(px(10.0))
+                .items_center()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("footer-settings-btn")
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(arc.tab_hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_page(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Settings)
+                                        .size(px(14.0))
+                                        .text_color(arc.chrome_text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("footer-history-btn")
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(arc.tab_hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_history_page(window, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Clock)
+                                        .size(px(14.0))
+                                        .text_color(arc.chrome_text_muted),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(4.0))
+                        .when(can_page_left, |el| {
+                            el.child(
                                 div()
-                                    .id("footer-settings-btn")
-                                    .size(px(28.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(8.0))
+                                    .id("footer-spaces-prev")
+                                    .w(px(18.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(arc.tab_hover_bg))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings_page(cx);
+                                        this.footer_space_offset =
+                                            this.footer_space_offset.saturating_sub(1);
+                                        cx.notify();
                                     }))
                                     .child(
-                                        Icon::new(IconName::Settings)
-                                            .size(px(14.0))
+                                        Icon::new(IconName::ChevronLeft)
+                                            .size(px(12.0))
                                             .text_color(arc.chrome_text_muted),
                                     ),
                             )
-                            .child(
+                        })
+                        .children(self.spaces[footer_start..footer_end].iter().map(|space| {
+                            let is_active = space.id == self.active_space_id;
+                            let sid = space.id.clone();
+                            let sid_over = space.id.clone();
+                            let sid_drop = space.id.clone();
+                            let dot_color = parse_hex_color(
+                                space.color.as_deref().unwrap_or(DEFAULT_SPACE_COLOR),
+                            );
+                            let initial = workspace_monogram(&space.name);
+                            let custom_icon = workspace_icon_name(space.icon.as_deref());
+                            let fg = if is_active {
+                                arc.chrome_text
+                            } else {
+                                arc.chrome_text_muted
+                            };
+                            let payload = DraggedSpace {
+                                space_id: space.id.clone(),
+                                name: SharedString::from(space.name.clone()),
+                                accent: dot_color,
+                            };
+
+                            div()
+                                .id(SharedString::from(format!("space-chip-{}", space.id)))
+                                .relative()
+                                .size(px(28.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .when(is_active, |el| {
+                                    el.bg(arc.dock_active_bg)
+                                        .border_1()
+                                        .border_color(arc.tab_active_border)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(arc.chrome_text)
+                                })
+                                .when(!is_active, |el| {
+                                    el.text_color(arc.chrome_text_muted).hover(|s| {
+                                        s.bg(arc.dock_hover_bg).text_color(arc.chrome_text)
+                                    })
+                                })
+                                .on_drag(payload, move |dragged, _, _, cx| {
+                                    cx.new(|_| DragGhostView {
+                                        label: dragged.name.clone(),
+                                        accent: dragged.accent,
+                                        bg: palette.modal_bg,
+                                        border: palette.card_border,
+                                        text: palette.text_primary,
+                                    })
+                                })
+                                .drag_over::<DraggedSpace>(move |style, dragged, _, _| {
+                                    if dragged.space_id != sid_over {
+                                        style.border_l_2().border_color(dot_color)
+                                    } else {
+                                        style
+                                    }
+                                })
+                                .on_drop(cx.listener(move |this, dragged: &DraggedSpace, _, cx| {
+                                    this.reorder_space(&dragged.space_id, &sid_drop, cx);
+                                }))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch_space(sid.clone(), window, cx);
+                                }))
+                                .child(match custom_icon {
+                                    Some(icon) => Icon::new(icon)
+                                        .size(px(13.0))
+                                        .text_color(fg)
+                                        .into_any_element(),
+                                    None => initial.into_any_element(),
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(2.0))
+                                        .size(px(4.0))
+                                        .rounded_full()
+                                        .bg(dot_color)
+                                        .opacity(if is_active { 1.0 } else { 0.6 }),
+                                )
+                        }))
+                        .when(can_page_right, |el| {
+                            el.child(
                                 div()
-                                    .id("footer-history-btn")
-                                    .size(px(28.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(8.0))
+                                    .id("footer-spaces-next")
+                                    .w(px(18.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(arc.tab_hover_bg))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_history_page(window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.footer_space_offset =
+                                            this.footer_space_offset.saturating_add(1);
+                                        cx.notify();
                                     }))
                                     .child(
-                                        Icon::new(IconName::Clock)
-                                            .size(px(14.0))
+                                        Icon::new(IconName::ChevronRight)
+                                            .size(px(12.0))
                                             .text_color(arc.chrome_text_muted),
                                     ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .justify_center()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(can_page_left, |el| {
-                                el.child(
-                                    div()
-                                        .id("footer-spaces-prev")
-                                        .w(px(18.0))
-                                        .h(px(26.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(arc.tab_hover_bg))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.footer_space_offset =
-                                                this.footer_space_offset.saturating_sub(1);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::ChevronLeft)
-                                                .size(px(12.0))
-                                                .text_color(arc.chrome_text_muted),
-                                        ),
-                                )
-                            })
-                            .children(self.spaces[footer_start..footer_end].iter().map(|space| {
-                                let is_active = space.id == self.active_space_id;
-                                let sid = space.id.clone();
-                                let sid_over = space.id.clone();
-                                let sid_drop = space.id.clone();
-                                let dot_color = parse_hex_color(
-                                    space.color.as_deref().unwrap_or(DEFAULT_SPACE_COLOR),
-                                );
-                                let initial = workspace_monogram(&space.name);
-                                let custom_icon = workspace_icon_name(space.icon.as_deref());
-                                let fg = if is_active {
-                                    arc.chrome_text
-                                } else {
-                                    arc.chrome_text_muted
-                                };
-                                let payload = DraggedSpace {
-                                    space_id: space.id.clone(),
-                                    name: SharedString::from(space.name.clone()),
-                                    accent: dot_color,
-                                };
-
-                                div()
-                                    .id(SharedString::from(format!("space-chip-{}", space.id)))
-                                    .relative()
-                                    .size(px(28.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(11.5))
-                                    .when(is_active, |el| {
-                                        el.bg(arc.dock_active_bg)
-                                            .border_1()
-                                            .border_color(arc.tab_active_border)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(arc.chrome_text)
-                                    })
-                                    .when(!is_active, |el| {
-                                        el.text_color(arc.chrome_text_muted).hover(|s| {
-                                            s.bg(arc.dock_hover_bg).text_color(arc.chrome_text)
-                                        })
-                                    })
-                                    .on_drag(payload, move |dragged, _, _, cx| {
-                                        cx.new(|_| DragGhostView {
-                                            label: dragged.name.clone(),
-                                            accent: dragged.accent,
-                                            bg: palette.modal_bg,
-                                            border: palette.card_border,
-                                            text: palette.text_primary,
-                                        })
-                                    })
-                                    .drag_over::<DraggedSpace>(move |style, dragged, _, _| {
-                                        if dragged.space_id != sid_over {
-                                            style.border_l_2().border_color(dot_color)
-                                        } else {
-                                            style
-                                        }
-                                    })
-                                    .on_drop(cx.listener(
-                                        move |this, dragged: &DraggedSpace, _, cx| {
-                                            this.reorder_space(&dragged.space_id, &sid_drop, cx);
-                                        },
-                                    ))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_space(sid.clone(), window, cx);
-                                    }))
-                                    .child(match custom_icon {
-                                        Some(icon) => Icon::new(icon)
-                                            .size(px(13.0))
-                                            .text_color(fg)
-                                            .into_any_element(),
-                                        None => initial.into_any_element(),
-                                    })
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(2.0))
-                                            .size(px(4.0))
-                                            .rounded_full()
-                                            .bg(dot_color)
-                                            .opacity(if is_active { 1.0 } else { 0.6 }),
-                                    )
-                            }))
-                            .when(can_page_right, |el| {
-                                el.child(
-                                    div()
-                                        .id("footer-spaces-next")
-                                        .w(px(18.0))
-                                        .h(px(26.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(arc.tab_hover_bg))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.footer_space_offset =
-                                                this.footer_space_offset.saturating_add(1);
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::ChevronRight)
-                                                .size(px(12.0))
-                                                .text_color(arc.chrome_text_muted),
-                                        ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("footer-import-btn")
-                            .size(px(28.0))
-                            .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(arc.tab_hover_bg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_import_dialog(window, cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::FolderOpen)
-                                    .size(px(14.0))
-                                    .text_color(arc.chrome_text_muted),
-                            ),
-                    ),
-            )
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("footer-import-btn")
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(arc.tab_hover_bg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.trigger_import_dialog(window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::FolderOpen)
+                                .size(px(14.0))
+                                .text_color(arc.chrome_text_muted),
+                        ),
+                ),
+        )
     }
 
     fn render_tab_row(
@@ -6410,50 +6565,36 @@ impl Render for KangPosView {
             .flex_row()
             .overflow_hidden()
             .when_some(self.settings_page.as_ref(), |el, page| {
-                el.child(
-                    v_flex()
-                        .size_full()
-                        .overflow_hidden()
-                        .child(render_app_title_bar(
-                            "settings",
-                            IconName::ArrowLeft,
-                            &self.app_icon,
-                            "Settings",
-                            arc,
-                            palette,
-                            window,
-                            cx,
-                            cx.listener(|this, _, window, cx| {
-                                this.close_settings_page(window, cx);
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .mx(px(ARC_FRAME_INSET))
-                                .mb(px(ARC_FRAME_INSET))
-                                .rounded(px(ARC_CANVAS_RADIUS))
-                                .bg(arc.canvas_bg)
-                                .border_1()
-                                .border_color(arc.canvas_border)
-                                .shadow_sm()
-                                .overflow_hidden()
-                                .child(render_settings_page(
-                                    page,
-                                    self.theme,
-                                    self.animations_enabled,
-                                    self.check_for_updates,
-                                    &self.update,
-                                    self.send_options,
-                                    self.db.db_path(),
-                                    arc,
-                                    palette,
-                                    window,
-                                    cx,
-                                )),
-                        ),
+                let entity_back = cx.entity().downgrade();
+                let content = render_settings_page(
+                    page,
+                    self.theme,
+                    self.animations_enabled,
+                    self.check_for_updates,
+                    &self.update,
+                    self.send_options,
+                    self.db.db_path(),
+                    arc,
+                    palette,
+                    window,
+                    cx,
                 )
+                .into_any_element();
+                el.child(render_subpage_frame(
+                    "settings",
+                    &self.app_icon,
+                    "Settings",
+                    arc,
+                    palette,
+                    content,
+                    window,
+                    cx,
+                    move |_, window, cx| {
+                        let _ = entity_back.update(cx, |this, cx| {
+                            this.close_settings_page(window, cx);
+                        });
+                    },
+                ))
             })
             .when_some(self.history_page.as_ref(), |el, page| {
                 let space_names: HashMap<String, String> = self
@@ -6461,44 +6602,39 @@ impl Render for KangPosView {
                     .iter()
                     .map(|s| (s.id.clone(), s.name.clone()))
                     .collect();
-                el.child(
-                    v_flex()
-                        .size_full()
-                        .overflow_hidden()
-                        .child(render_app_title_bar(
-                            "history",
-                            IconName::ArrowLeft,
-                            &self.app_icon,
-                            "Request History",
-                            arc,
-                            palette,
-                            window,
-                            cx,
-                            cx.listener(|this, _, window, cx| {
-                                this.close_history_page(window, cx);
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .mx(px(ARC_FRAME_INSET))
-                                .mb(px(ARC_FRAME_INSET))
-                                .rounded(px(ARC_CANVAS_RADIUS))
-                                .bg(arc.canvas_bg)
-                                .border_1()
-                                .border_color(arc.canvas_border)
-                                .shadow_sm()
-                                .overflow_hidden()
-                                .child(render_history_page(page, &space_names, arc, palette, cx)),
-                        ),
-                )
+                let entity_back = cx.entity().downgrade();
+                let content =
+                    render_history_page(page, &space_names, arc, palette, cx).into_any_element();
+                el.child(render_subpage_frame(
+                    "history",
+                    &self.app_icon,
+                    "Request History",
+                    arc,
+                    palette,
+                    content,
+                    window,
+                    cx,
+                    move |_, window, cx| {
+                        let _ = entity_back.update(cx, |this, cx| {
+                            this.close_history_page(window, cx);
+                        });
+                    },
+                ))
             })
             .when(
                 self.settings_page.is_none() && self.history_page.is_none(),
                 |el| {
+                    let peek_render = if self.can_peek_rail() || self.rail_peek.is_visible() {
+                        self.rail_peek
+                            .sample_overlay_render(self.rail_open, window, cx)
+                    } else {
+                        None
+                    };
+                    let entity_trig_hover = cx.entity().downgrade();
+                    let entity_trig_move = cx.entity().downgrade();
                     el.when(self.rail_open, |el| {
                         el.child(self.render_left_rail(
+                            None,
                             active_space.as_ref(),
                             active_tab.as_ref(),
                             arc,
@@ -6557,35 +6693,37 @@ impl Render for KangPosView {
                                         })
                                         .into_any_element()
                                 });
+                                let entity_toggle_rail = cx.entity().downgrade();
+                                let entity_open_palette = cx.entity().downgrade();
                                 render_arc_studio_top_chrome(
+                                    "KangPos",
                                     self.rail_open,
                                     &self.app_icon,
                                     collapsed_ctx,
                                     arc,
                                     window,
                                     cx,
-                                    cx.listener(|this, _, _, cx| this.toggle_rail(cx)),
-                                    cx.listener(|this, _, window, cx| {
-                                        this.open_command_palette(
-                                            PaletteMode::Commands,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
+                                    move |_, _, cx| {
+                                        let _ = entity_toggle_rail.update(cx, |this, cx| {
+                                            this.toggle_rail(cx);
+                                        });
+                                    },
+                                    move |_, window, cx| {
+                                        let _ = entity_open_palette.update(cx, |this, cx| {
+                                            this.open_command_palette(
+                                                PaletteMode::Commands,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
                                 )
                             })
-                            .child(
+                            .child(render_rounded_canvas(
+                                self.rail_open,
+                                arc,
                                 v_flex()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .mr(px(ARC_FRAME_INSET))
-                                    .mb(px(ARC_FRAME_INSET))
-                                    .when(!self.rail_open, |f| f.ml(px(ARC_FRAME_INSET)))
-                                    .rounded(px(ARC_CANVAS_RADIUS))
-                                    .bg(arc.canvas_bg)
-                                    .border_1()
-                                    .border_color(arc.canvas_border)
-                                    .shadow_sm()
+                                    .size_full()
                                     .overflow_hidden()
                                     .child({
                                         let main_surface = self
@@ -6646,9 +6784,35 @@ impl Render for KangPosView {
                                         arc,
                                         palette,
                                         cx,
-                                    )),
-                            ),
+                                    ))
+                                    .into_any_element(),
+                            )),
                     )
+                    .when(!self.rail_open, |el| {
+                        el.child(render_rail_peek_trigger(
+                            move |&hovered, _, cx| {
+                                let _ = entity_trig_hover.update(cx, |this, cx| {
+                                    this.handle_rail_peek_trigger_hover(hovered, cx);
+                                });
+                            },
+                            move |_, _, cx| {
+                                let _ = entity_trig_move.update(cx, |this, cx| {
+                                    this.handle_rail_peek_trigger_move(cx);
+                                });
+                            },
+                        ))
+                    })
+                    .when_some(peek_render, |el, peek| {
+                        el.child(self.render_left_rail(
+                            Some(peek),
+                            active_space.as_ref(),
+                            active_tab.as_ref(),
+                            arc,
+                            palette,
+                            window,
+                            cx,
+                        ))
+                    })
                     .when(self.workspace_dropdown_open, |el| {
                         el.child(self.render_workspace_flyout(arc, palette, cx))
                     })

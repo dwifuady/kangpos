@@ -4,12 +4,10 @@ use kangpos_core::RequestSpec;
 use kangpos_core::http::HttpState;
 use kangpos_core::storage::DatabaseManager;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-use crate::protocol::{
-    ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, jsonrpc_error,
-    jsonrpc_result, negotiate_protocol_version,
+use studio_mcp::{
+    BoxFuture, ERR_INVALID_PARAMS, McpHandler, McpServerInfo, handle_jsonrpc_message, run_stdio,
 };
+
 use crate::tools::{call_tool, format_template_compact, list_tool_definitions};
 
 const SERVER_INSTRUCTIONS: &str = "KangPos is a template-first API client. \
@@ -33,137 +31,38 @@ impl McpServer {
         }
     }
 
-    pub async fn run_stdio(&self) -> std::io::Result<()> {
-        let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        let mut lines = BufReader::new(stdin).lines();
-
-        while let Some(line) = lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = match serde_json::from_str::<Value>(trimmed) {
-                Ok(msg) => self.handle_request(msg).await,
-                Err(err) => Some(jsonrpc_error(
-                    Value::Null,
-                    ERR_PARSE,
-                    format!("Parse error: {err}"),
-                )),
-            };
-            if let Some(resp) = response {
-                let mut encoded = serde_json::to_string(&resp)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                encoded.push('\n');
-                stdout.write_all(encoded.as_bytes()).await?;
-                stdout.flush().await?;
-            }
-        }
-
-        Ok(())
+    pub async fn run_stdio(self: Arc<Self>) -> std::io::Result<()> {
+        run_stdio(self).await
     }
 
+    #[allow(dead_code)]
     pub async fn handle_request(&self, msg: Value) -> Option<Value> {
-        let obj = match msg.as_object() {
-            Some(o) => o,
-            None => {
-                return Some(jsonrpc_error(
-                    Value::Null,
-                    ERR_INVALID_REQUEST,
-                    "Request must be a JSON object",
-                ));
-            }
-        };
+        handle_jsonrpc_message(self, msg).await
+    }
+}
 
-        // Notifications have no "id" and must never receive a response.
-        let id = obj.get("id")?.clone();
-        let method = match obj.get("method").and_then(Value::as_str) {
-            Some(m) => m,
-            None => {
-                return Some(jsonrpc_error(
-                    id,
-                    ERR_INVALID_REQUEST,
-                    "Missing or invalid 'method'",
-                ));
-            }
-        };
-        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
-
-        let resp = match method {
-            "initialize" => self.handle_initialize(id, &params),
-            "ping" => jsonrpc_result(id, json!({})),
-            "tools/list" => jsonrpc_result(
-                id,
-                json!({ "tools": list_tool_definitions(self.read_only) }),
-            ),
-            "tools/call" => self.handle_tools_call(id, params).await,
-            "resources/list" => self.handle_resources_list(id),
-            "resources/templates/list" => jsonrpc_result(
-                id,
-                json!({
-                    "resourceTemplates": [
-                        {
-                            "uriTemplate": "kangpos://space/{space_id}/templates",
-                            "name": "Space Templates",
-                            "description": "Compact list of folders and templates in a KangPos space.",
-                            "mimeType": "application/json"
-                        },
-                        {
-                            "uriTemplate": "kangpos://template/{template_id}",
-                            "name": "Template Definition",
-                            "description": "Full template record including its parsed RequestSpec.",
-                            "mimeType": "application/json"
-                        }
-                    ]
-                }),
-            ),
-            "resources/read" => self.handle_resources_read(id, &params),
-            other => jsonrpc_error(
-                id,
-                ERR_METHOD_NOT_FOUND,
-                format!("Method not found: {other}"),
-            ),
-        };
-
-        Some(resp)
+impl McpHandler for McpServer {
+    fn server_info(&self) -> McpServerInfo {
+        McpServerInfo {
+            name: "kangpos-mcp".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            instructions: SERVER_INSTRUCTIONS.to_string(),
+            supports_resources: true,
+        }
     }
 
-    fn handle_initialize(&self, id: Value, params: &Value) -> Value {
-        let requested_version = params.get("protocolVersion").and_then(Value::as_str);
-        let version = negotiate_protocol_version(requested_version);
-        jsonrpc_result(
-            id,
-            json!({
-                "protocolVersion": version,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "kangpos-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": SERVER_INSTRUCTIONS
-            }),
-        )
+    fn list_tools(&self) -> Value {
+        json!({ "tools": list_tool_definitions(self.read_only) })
     }
 
-    async fn handle_tools_call(&self, id: Value, params: Value) -> Value {
-        let name = match params.get("name").and_then(Value::as_str) {
-            Some(n) if !n.trim().is_empty() => n.to_string(),
-            _ => {
-                return jsonrpc_error(id, ERR_INVALID_PARAMS, "Missing or empty 'params.name'");
-            }
-        };
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let result = call_tool(&self.db, &self.http, self.read_only, &name, args).await;
-        jsonrpc_result(id, result)
+    fn call_tool(&self, name: String, arguments: Value) -> BoxFuture<'_, Result<Value, Value>> {
+        let db = Arc::clone(&self.db);
+        let http = Arc::clone(&self.http);
+        let read_only = self.read_only;
+        Box::pin(async move { Ok(call_tool(&db, &http, read_only, &name, arguments).await) })
     }
 
-    fn handle_resources_list(&self, id: Value) -> Value {
+    fn list_resources(&self) -> Value {
         let mut resources = vec![json!({
             "uri": "kangpos://spaces",
             "name": "Spaces",
@@ -182,14 +81,36 @@ impl McpServer {
             }
         }
 
-        jsonrpc_result(id, json!({ "resources": resources }))
+        json!({ "resources": resources })
     }
 
-    fn handle_resources_read(&self, id: Value, params: &Value) -> Value {
+    fn list_resource_templates(&self) -> Value {
+        json!({
+            "resourceTemplates": [
+                {
+                    "uriTemplate": "kangpos://space/{space_id}/templates",
+                    "name": "Space Templates",
+                    "description": "Compact list of folders and templates in a KangPos space.",
+                    "mimeType": "application/json"
+                },
+                {
+                    "uriTemplate": "kangpos://template/{template_id}",
+                    "name": "Template Definition",
+                    "description": "Full template record including its parsed RequestSpec.",
+                    "mimeType": "application/json"
+                }
+            ]
+        })
+    }
+
+    fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
         let uri = match params.get("uri").and_then(Value::as_str) {
             Some(u) if !u.trim().is_empty() => u,
             _ => {
-                return jsonrpc_error(id, ERR_INVALID_PARAMS, "Missing or empty 'params.uri'");
+                return Err((
+                    ERR_INVALID_PARAMS,
+                    "Missing or empty 'params.uri'".to_string(),
+                ));
             }
         };
 
@@ -226,11 +147,7 @@ impl McpServer {
                     }))
                 })
             } else {
-                return jsonrpc_error(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    format!("Unknown resource URI: {uri}"),
-                );
+                return Err((ERR_INVALID_PARAMS, format!("Unknown resource URI: {uri}")));
             }
         } else if let Some(template_id) = uri.strip_prefix("kangpos://template/") {
             self.db.get_template(template_id).map(|t| {
@@ -245,30 +162,23 @@ impl McpServer {
                 })
             })
         } else {
-            return jsonrpc_error(
-                id,
-                ERR_INVALID_PARAMS,
-                format!("Unknown resource URI: {uri}"),
-            );
+            return Err((ERR_INVALID_PARAMS, format!("Unknown resource URI: {uri}")));
         };
 
         match payload {
             Ok(data) => {
                 let text = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
-                jsonrpc_result(
-                    id,
-                    json!({
-                        "contents": [
-                            {
-                                "uri": uri,
-                                "mimeType": "application/json",
-                                "text": text
-                            }
-                        ]
-                    }),
-                )
+                Ok(json!({
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": text
+                        }
+                    ]
+                }))
             }
-            Err(err) => jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string()),
+            Err(err) => Err((ERR_INVALID_PARAMS, err.to_string())),
         }
     }
 }
@@ -277,6 +187,7 @@ impl McpServer {
 mod tests {
     use super::*;
     use crate::tools::SECRET_MASK;
+    use studio_mcp::ERR_METHOD_NOT_FOUND;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
