@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  KangPos app icon — master source (1024x1024).
+  Built as a direct sibling of Larik SQL Studio's icon (same 944x944 rx=216
+  squircle tile, 3-stop diagonal gradient, and #F7F7FB monochrome mark with
+  three fading 0.92 / 0.62 / 0.36 pills).
+
+  The mark is a swept paper plane (send / "Kang Pos") trailing three fading
+  request pills, tuned for crisp legibility down to 16 px.
+
+  Consumed by the Rust app (kangpos-ui):
+    app_icon.png    88x88            title bar / settings mark (include_bytes!)
+    AppIcon.ico     16/24/32/48/256  Win32 exe icon (resource ID 1)
+  See README.md next to this file for regeneration.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F06D32"/>
+      <stop offset="0.55" stop-color="#DF571C"/>
+      <stop offset="1" stop-color="#B83E0E"/>
+    </linearGradient>
+  </defs>
+
+  <!-- app tile (matches Larik's exact squircle geometry) -->
+  <rect x="40" y="40" width="944" height="944" rx="216" fill="url(#tile)"/>
+
+  <!-- glyph, scaled 106% and optically centered inside the tile -->
+  <g transform="translate(512 512) scale(1.06) translate(-518 -512)">
+    <!-- three fading request pills (Larik's exact 0.92 / 0.62 / 0.36 alpha ramp) -->
+    <g fill="#F7F7FB">
+      <rect x="206" y="348" width="168" height="72" rx="36" opacity="0.92"/>
+      <rect x="252" y="476" width="122" height="72" rx="36" opacity="0.62"/>
+      <rect x="206" y="604" width="168" height="72" rx="36" opacity="0.36"/>
+    </g>
+
+    <!-- swept paper plane / send mark -->
+    <path d="M 416 292
+             Q 404 274 424 284
+             L 818 490
+             Q 838 500 838 512
+             Q 838 524 818 534
+             L 424 740
+             Q 404 750 416 732
+             L 486 558
+             L 656 512
+             L 486 466
+             Z"
+          fill="#F7F7FB"/>
+  </g>
+</svg>

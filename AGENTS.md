@@ -1,36 +1,39 @@
 # KangPos — agent guide
 
-Template-first API client. Tauri 2 + Rust backend, React 19 + TypeScript + Vite + Tailwind 4 +
-Zustand frontend. Layout and visual language come from Larik SQL Studio
-(`../larik-sql-studio`); keep them in step (see Larik's `DESIGN.md` / `PRODUCT.md`).
+Template-first API client built in pure Rust with GPUI (`gpui-kit`), matching the layout,
+Arc-style Mica shell, and visual language of Larik SQL Studio (`C:\dev\larik-sql-studio`).
 
 Read `docs/DESIGN.md` first. The rules that matter most:
 
 1. A tab is a **copy** of its template; it never edits the template except through
-   "Update template" / "Save as new template".
+   "Update template" (`Ctrl+S`) / "Save as template".
 2. A tab is a **snapshot**; template edits never reach existing tabs.
-3. `{{name}}` is a tab param if declared in `request.params`, otherwise an environment variable.
+3. `{{name}}` is a tab param if declared in `request.params`, otherwise an environment variable
+   (or a Postman dynamic variable like `{{$guid}}`).
+4. **Pinned & template requests live in the schema pane** (`TemplatesPaneView`), docked as a
+   resizable drawer on the left side of the rounded workspace canvas — mirroring Larik's Schema Explorer.
 
 ## Layout
 
-- `src-tauri/src/storage.rs` — SQLite (spaces, environments, templates, tabs, app_state).
-  Request specs are JSON columns owned by the frontend.
-- `src-tauri/src/http.rs` — sends an already-resolved request with reqwest; cancel by request id.
-- `src-tauri/src/commands.rs` — Tauri commands; errors are `{ code, message }`.
-- `src/utils/variables.ts`, `src/utils/request.ts` — placeholder resolution, auth, bodies, cURL,
-  tab titles. Pure and unit-tested.
-- `src/utils/importers/` — Postman collection/environment and OpenAPI/Swagger importers. Anything
-  not carried over must be reported in `warnings`, never dropped silently.
-- `src/store/slices/` — `workspaceSlice` (spaces, envs, templates), `tabsSlice` (tabs, autosave,
-  send), `uiSlice`.
-- `src/dev/browserMock.ts` — in-memory backend for `npm run dev` in a plain browser.
+- `crates/kangpos-core/src/storage.rs` — SQLite (spaces, environments, templates, template_folders,
+  tabs, app_state). Compatible with existing `%APPDATA%\kangpos\KangPos\data\kangpos.db` files.
+- `crates/kangpos-core/src/variables.rs`, `request.rs` — `{{var}}` resolution, auth, bodies,
+  cURL export, tab titles. Pure and unit-tested.
+- `crates/kangpos-core/src/http.rs` — reqwest + rustls (including native OS cert roots), cancel by id.
+- `crates/kangpos-core/src/importers/` — Postman collection/environment and OpenAPI 3 / Swagger 2
+  (JSON/YAML) importers. Unsupported items are reported in `warnings`, never silently dropped.
+- `crates/kangpos-core/src/sync.rs` — optional YAML folder sync + `notify` watcher.
+- `crates/kangpos-ui/src/` — GPUI app (`gpui-kit 0.10.0`):
+  - `theme.rs` — `ArcSpaceTheme`, `StudioPalette`, syntax highlight themes, HTTP method colors.
+  - `window_title_bar.rs` — Win32 hit-tested Arc top chrome & window controls.
+  - `templates_pane.rs` — Schema-pane equivalent holding **Pinned Requests** & nested template folders.
+  - `request_pane.rs`, `response_pane.rs` — Request editor (Method/URL, Inputs form, Query/Headers/Body/Auth/Inputs/Scripts) & Response viewer.
+  - `command_palette.rs`, `modals.rs`, `settings_page.rs`, `studio.rs` — Command Palette / Template Picker, Environments & Space/Sync modals, Settings page, and main `KangPosView`.
 
 ## Checks before committing
 
 ```bash
-npx tsc --noEmit && npx eslint src && npx vitest run
-cd src-tauri && cargo test && cargo clippy
+cargo fmt --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
 ```
-
-Keep the Tauri npm packages on the same minor version as the Rust crates in `Cargo.lock`
-(`tauri dev` warns otherwise).

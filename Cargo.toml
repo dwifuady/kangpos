@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kangpos-core",
+    "crates/kangpos-update",
+    "crates/kangpos-ui",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.4.0"
+license = "MIT"
+authors = ["Dwi Fuady"]
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+gpui-kit = { version = "0.10.0", features = ["tree-sitter", "tree-sitter-javascript", "tree-sitter-html"] }
+hayro = "0.10.0"
+lsp-types = "0.97"
+notify-debouncer-mini = "0.7.0"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "gzip", "brotli", "deflate", "multipart", "http2", "charset"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier", "gzip", "win-system-proxy"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
+kangpos-core = { path = "crates/kangpos-core" }
+kangpos-update = { path = "crates/kangpos-update" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

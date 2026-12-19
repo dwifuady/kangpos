@@ -47,16 +47,11 @@ Unsupported pieces (Postman pre-request/test scripts, file uploads in Postman co
 
 ## Architecture
 
-Same stack as Larik: **Tauri 2 + Rust**, **React 19 + TypeScript + Vite**, **Tailwind 4**, **Zustand** (slices), **Monaco**, **SQLite** (`rusqlite`).
+Same stack as Larik SQL Studio: **pure Rust + GPUI (`gpui-kit`)**, **SQLite** (`rusqlite`), **reqwest** (with rustls + native OS certificate roots), and Windows 11 **Mica** framing (`ArcSpaceTheme` + `StudioPalette`).
 
-- **Rust is thin.** It handles SQLite persistence, sends HTTP (`reqwest` + rustls, so there's no CORS, and each request can set a timeout, redirect policy and TLS verification), handles cancellation, and reads files for import (with a size limit).
-- **TypeScript owns request semantics:** variable resolution, auth → headers, URL-encoded bodies, importers, cURL export. These are pure functions with unit tests.
-- Request definitions are stored as one JSON column (`request`) on templates and tabs, so the request shape can change without SQLite migrations.
-- **Sidebar drag-and-drop is HTML5 DOM drag**, not Tauri's file drop. `tauri.conf.json` sets
-  `dragDropEnabled: false` on the window: with it on (the default), wry replaces the WebView2 drop
-  target with its own (which only understands dropped files) so `dragstart`/`dragover`/`drop` never
-  reach the page on Windows. Turning it on again also turns reordering off, and nothing in the app
-  uses OS file drops.
+- **`crates/kangpos-core`** owns persistence (`storage.rs`), variable resolution (`variables.rs`), request building & cURL export (`request.rs`), HTTP execution (`http.rs`), Postman/OpenAPI importers (`importers/`), nested folder tree construction (`folder_tree.rs`), and optional YAML directory sync (`sync.rs`).
+- **`crates/kangpos-ui`** owns the GPUI desktop shell (`studio.rs`), Arc top chrome (`window_title_bar.rs`), **Templates & Pinned Requests pane** (`templates_pane.rs`, placed in Larik's Schema Pane slot), request editor (`request_pane.rs`), response viewer (`response_pane.rs`), command palette / template picker (`command_palette.rs`), environment / space / import modals (`modals.rs`), and settings (`settings_page.rs`).
+- Request definitions are stored as one JSON column (`request`) on templates and tabs, so the request shape stays compatible with existing SQLite databases.
 
 ### Storage (SQLite, `%APPDATA%/com.kangpos.app/kangpos.db`)
 

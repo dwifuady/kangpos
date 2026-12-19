@@ -1,21 +1,27 @@
-# https://taskfile.dev
-
 version: '3'
 
 tasks:
-  default:
-    desc: Show all available tasks
-    cmds:
-      - task --list-all
-
   run:
-    desc: Run the Tauri application in development mode
+    desc: Run KangPos desktop app (GPUI)
+    env:
+      CARGO_HTTP_CHECK_REVOKE: 'false'
     cmds:
-      - CARGO_HTTP_CHECK_REVOKE=false npm run tauri dev
-    silent: true
+      - cargo run -p kangpos-ui
 
   build:
-    desc: Build the Tauri application
+    desc: Build release binary
+    env:
+      CARGO_HTTP_CHECK_REVOKE: 'false'
     cmds:
-      - CARGO_HTTP_CHECK_REVOKE=false npm run tauri build
-    silent: true
+      - cargo build --release -p kangpos-ui
+
+  test:
+    desc: Run workspace tests
+    cmds:
+      - cargo test --workspace
+
+  lint:
+    desc: Run rustfmt check and clippy
+    cmds:
+      - cargo fmt --check
+      - cargo clippy --workspace --all-targets
