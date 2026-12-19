@@ -73,6 +73,7 @@ const KEY_ORDER: &[&str] = &[
     "kangpos",
     "id",
     "name",
+    "label",
     "color",
     "method",
     "url",
@@ -95,6 +96,7 @@ const KEY_ORDER: &[&str] = &[
     "required",
     "options",
     "description",
+    "placeholder",
     "raw",
     "fields",
     "token",
@@ -107,12 +109,14 @@ const KEY_ORDER: &[&str] = &[
 const STRING_KEYS: &[&str] = &[
     "id",
     "name",
+    "label",
     "method",
     "url",
     "key",
     "value",
     "default",
     "description",
+    "placeholder",
     "raw",
     "token",
     "username",
@@ -133,8 +137,10 @@ fn clean(value: &Value) -> Value {
                 if v.is_null() || matches!(v, Value::Array(a) if a.is_empty()) {
                     continue;
                 }
-                if matches!(k.as_str(), "raw" | "description" | "before" | "after")
-                    && v.as_str().is_some_and(|t| t.trim().is_empty())
+                if matches!(
+                    k.as_str(),
+                    "raw" | "description" | "label" | "placeholder" | "before" | "after"
+                ) && v.as_str().is_some_and(|t| t.trim().is_empty())
                 {
                     continue;
                 }
@@ -1660,6 +1666,52 @@ mod dropdown_tests {
         );
         let back = parse_yaml(&text).unwrap();
         assert_eq!(back["params"][0]["options"], json!(["open", "closed"]));
+    }
+
+    #[test]
+    fn typed_inputs_and_metadata_round_trip() {
+        use crate::{InputType, RequestSpec, TemplateParam};
+
+        let params: Vec<TemplateParam> = InputType::ALL
+            .into_iter()
+            .map(|ty| {
+                let name = format!("p_{}", ty.label().to_lowercase());
+                TemplateParam {
+                    name: name.clone(),
+                    label: Some(format!("{} Label", ty.label())),
+                    default: if ty == InputType::Boolean {
+                        "true".into()
+                    } else if ty.has_options() {
+                        "a".into()
+                    } else {
+                        String::new()
+                    },
+                    required: matches!(ty, InputType::Text | InputType::Secret),
+                    description: Some(format!("Help for {name}")),
+                    placeholder: Some(format!("Enter {name}")),
+                    input_type: Some(ty),
+                    options: ty
+                        .has_options()
+                        .then(|| vec!["a".into(), "b".into(), "c".into()]),
+                }
+            })
+            .collect();
+
+        let spec = RequestSpec {
+            url: "https://example.com".into(),
+            params: params.clone(),
+            ..Default::default()
+        };
+        let doc = template_document("id1", "Typed Demo", &spec.to_value());
+        let yaml = render(&doc).unwrap();
+        assert!(yaml.contains("label: Text Label\n"), "{yaml}");
+        assert!(yaml.contains("placeholder: Enter p_text\n"), "{yaml}");
+
+        let mut req_map = parse_yaml(&yaml).unwrap();
+        req_map.remove("id");
+        req_map.remove("name");
+        let parsed = RequestSpec::from_value(&Value::Object(req_map));
+        assert_eq!(parsed.params, params);
     }
 }
 

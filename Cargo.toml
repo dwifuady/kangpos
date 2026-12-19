@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kangpos-core",
+    "crates/kangpos-mcp",
     "crates/kangpos-update",
     "crates/kangpos-ui",
 ]
@@ -15,6 +16,7 @@ authors = ["Dwi Fuady"]
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.22"
+boa_engine = { version = "0.22", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 gpui-kit = { version = "0.10.0", features = ["tree-sitter", "tree-sitter-javascript", "tree-sitter-html"] }

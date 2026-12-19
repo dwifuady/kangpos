@@ -6,9 +6,12 @@ use std::collections::HashSet;
 use base64::Engine as _;
 
 use crate::http::{MultipartField, RequestBody, SendOptions, SendRequestInput};
-use crate::variables::{ResolveContext, extract_variables, param_value, resolve_text};
+use crate::variables::{
+    ResolveContext, VariableSource, classify_variable, extract_variables, param_value, resolve_text,
+};
 use crate::{
-    ApiKeyLocation, AuthSpec, BodyType, KeyValue, ParamValues, RequestSpec, TemplateParam,
+    ApiKeyLocation, AuthSpec, BodyType, EnvVariable, KeyValue, ParamValues, RequestSpec,
+    TemplateParam,
 };
 
 #[derive(Debug, Clone)]
@@ -361,6 +364,90 @@ pub fn to_send_input(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUrlPreview {
+    pub url: String,
+    pub unresolved: Vec<String>,
+}
+
+/// Resolve the request URL (including enabled query params and query-location
+/// API key auth) while masking secret environment variables and secret inputs
+/// with `"••••••"`.
+pub fn preview_resolved_url(spec: &RequestSpec, ctx: &ResolveContext<'_>) -> ResolvedUrlPreview {
+    let masked_env: Vec<EnvVariable> = ctx
+        .env
+        .iter()
+        .map(|v| {
+            if v.is_secret() {
+                EnvVariable {
+                    value: "••••••".to_string(),
+                    ..v.clone()
+                }
+            } else {
+                v.clone()
+            }
+        })
+        .collect();
+    let masked_params: Vec<TemplateParam> = ctx
+        .params
+        .iter()
+        .map(|p| {
+            if p.effective_type() == crate::InputType::Secret && !p.default.is_empty() {
+                TemplateParam {
+                    default: "••••••".to_string(),
+                    ..p.clone()
+                }
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    let mut masked_param_values = ctx.param_values.clone();
+    for p in ctx.params {
+        if p.effective_type() == crate::InputType::Secret
+            && let Some(val) = masked_param_values.get_mut(&p.name)
+            && !val.is_empty()
+        {
+            *val = "••••••".to_string();
+        }
+    }
+    let masked_ctx = ResolveContext {
+        params: &masked_params,
+        param_values: &masked_param_values,
+        env: &masked_env,
+        locals: ctx.locals,
+    };
+
+    let mut preview_unresolved = Vec::new();
+    let mut r = |text: &str| resolve_text(text, &masked_ctx, &mut preview_unresolved);
+
+    let resolved_base = r(&spec.url);
+    let url = if resolved_base.trim().is_empty() {
+        String::new()
+    } else {
+        let mut resolved_query: Vec<(String, String)> = enabled_rows(&spec.query)
+            .map(|q| (r(&q.key), r(&q.value)))
+            .collect();
+        if let AuthSpec::ApiKey {
+            key,
+            value,
+            location: ApiKeyLocation::Query,
+        } = &spec.auth
+            && !key.trim().is_empty()
+        {
+            resolved_query.push((r(key), r(value)));
+        }
+        append_query(&with_scheme(&resolved_base), &resolved_query)
+    };
+
+    let unresolved = request_variables(spec)
+        .into_iter()
+        .filter(|name| classify_variable(name, ctx) == VariableSource::Unresolved)
+        .collect();
+
+    ResolvedUrlPreview { url, unresolved }
+}
+
 pub fn request_variables(spec: &RequestSpec) -> Vec<String> {
     let mut parts = vec![spec.url.as_str(), spec.body.raw.as_str()];
     for row in &spec.query {
@@ -687,5 +774,98 @@ mod tests {
         assert_eq!(spec.query[1].key, "limit");
         assert_eq!(spec.query[1].value, "10");
         assert!(!normalize_url_query(&mut spec));
+    }
+
+    #[test]
+    fn preview_resolved_url_masks_secrets_and_reports_unresolved_across_request() {
+        let mut spec = RequestSpec {
+            method: HttpMethod::POST,
+            url: "{{baseUrl}}/users/{{userId}}".into(),
+            auth: AuthSpec::ApiKey {
+                key: "api_key".into(),
+                value: "{{apiKey}}".into(),
+                location: ApiKeyLocation::Query,
+            },
+            ..Default::default()
+        };
+        spec.query.push(KeyValue {
+            key: "filter".into(),
+            value: "active".into(),
+            enabled: true,
+            description: None,
+        });
+        spec.query.push(KeyValue {
+            key: "ignored".into(),
+            value: "nope".into(),
+            enabled: false,
+            description: None,
+        });
+        spec.headers.push(KeyValue {
+            key: "X-Trace".into(),
+            value: "{{missingHeaderVar}}".into(),
+            enabled: true,
+            description: None,
+        });
+        spec.body.body_type = BodyType::Json;
+        spec.body.raw = r#"{"org":"{{missingBodyVar}}"}"#.into();
+        spec.params.push(TemplateParam {
+            name: "userId".into(),
+            default: "7".into(),
+            required: true,
+            ..Default::default()
+        });
+
+        let mut values = ParamValues::new();
+        values.insert("userId".into(), "42".into());
+
+        let env = vec![
+            EnvVariable {
+                key: "baseUrl".into(),
+                value: "https://api.example.com".into(),
+                enabled: true,
+                secret: None,
+            },
+            EnvVariable {
+                key: "apiKey".into(),
+                value: "super-secret-value".into(),
+                enabled: true,
+                secret: Some(true),
+            },
+        ];
+        let ctx = ResolveContext {
+            params: &spec.params,
+            param_values: &values,
+            env: &env,
+            locals: None,
+        };
+
+        let preview = preview_resolved_url(&spec, &ctx);
+        assert!(!preview.url.contains("super-secret-value"));
+        assert!(
+            preview
+                .url
+                .starts_with("https://api.example.com/users/42?filter=active&api_key=")
+        );
+        // Verify masked bullet placeholder is encoded in query string (not raw secret).
+        assert!(
+            preview
+                .url
+                .contains("%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2%E2%80%A2")
+        );
+        assert!(!preview.url.contains("ignored="));
+        assert_eq!(
+            preview.unresolved,
+            vec!["missingBodyVar".to_string(), "missingHeaderVar".to_string()]
+        );
+
+        // Empty base URL stays empty while still detecting unresolved vars elsewhere.
+        let mut empty_url_spec = spec.clone();
+        empty_url_spec.url = "   ".into();
+        let empty_preview = preview_resolved_url(&empty_url_spec, &ctx);
+        assert_eq!(empty_preview.url, "");
+        assert_eq!(
+            empty_preview.unresolved,
+            vec!["missingBodyVar".to_string(), "missingHeaderVar".to_string()]
+        );
     }
 }

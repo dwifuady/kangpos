@@ -1,11 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::InteractiveElementExt as _;
-use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState, Position};
+use gpui_kit::component::input::{
+    EditorState, Input, InputEvent, InputState, Position, TextareaState,
+};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -18,16 +20,24 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     Window, WindowControlArea, actions, div, px, transparent_black,
 };
+use kangpos_core::folder_tree::{folder_name, folder_parent};
 use kangpos_core::http::{HttpState, SendOptions, send as http_send};
+use kangpos_core::importers::curl::{looks_like_curl, parse_curl};
 use kangpos_core::importers::parse_import_text;
 use kangpos_core::request::{
     add_params_as_query, build_request, format_url_with_query, normalize_url_query,
     pretty_format_json, sync_query_from_url, tab_title, to_curl, to_send_input, unused_params,
     url_without_query,
 };
+use kangpos_core::response_tools::{
+    JsonTable, ResponseDiff, byte_offset_to_position, diff_lines, evaluate_json_path,
+    extract_json_table, find_text_matches, normalize_body_for_diff,
+};
+use kangpos_core::scripts::{ScriptExecutionReport, run_after_script, run_before_script};
 use kangpos_core::storage::{
-    CreateTabInput, CreateTemplateInput, DatabaseManager, Environment, Space, Tab, Template,
-    TemplateFolder, UpdateEnvironmentInput, UpdateSpaceInput, UpdateTabInput, UpdateTemplateInput,
+    CreateHistoryInput, CreateTabInput, CreateTemplateInput, DatabaseManager, Environment,
+    HistoryEntry, HistoryStatusFilter, Space, Tab, Template, TemplateFolder, TemplateOrderInput,
+    UpdateEnvironmentInput, UpdateSpaceInput, UpdateTabInput, UpdateTemplateInput,
     normalize_folder_path,
 };
 use kangpos_core::sync::{self, SyncManager};
@@ -52,6 +62,7 @@ use crate::completion::{
     apply_variable_completion, collect_existing_folders, filter_folder_suggestions,
     match_variable_completion, render_var_autocomplete_popover,
 };
+use crate::history_page::{HistoryPageState, render_history_page};
 use crate::image_viewer::{
     ImageBackdrop, ImageViewMode, ImageViewerState, decode_image_bytes, suggest_image_filename,
 };
@@ -68,9 +79,12 @@ use crate::pdf_viewer::{
     MAX_CONTINUOUS_PAGES, PdfPageMode, PdfViewerState, parse_and_render_pdf, suggest_pdf_filename,
 };
 use crate::request_pane::{
-    KvRowInputs, ParamDefInputs, RequestEditors, RequestSection, ScriptTab, render_request_pane,
+    InputsPanelMode, KvRowInputs, ParamDefInputs, RequestEditors, RequestPaneState, RequestSection,
+    ScriptTab, render_request_pane,
 };
-use crate::response_pane::{ResponseTab, render_response_pane};
+use crate::response_pane::{
+    ResponseBodyViewMode, ResponseTab, ResponseToolsProps, render_response_pane,
+};
 use crate::settings_page::{SettingsPageState, render_settings_page};
 use crate::templates_pane::{
     TemplateFilterMode, TemplateRow, TemplatesPaneSync, TemplatesPaneView, build_template_rows,
@@ -99,6 +113,8 @@ actions!(
         ToggleTemplatesPane,
         ToggleLeftRail,
         OpenSettingsAction,
+        OpenHistoryAction,
+        FocusResponseSearchAction,
         NextTabAction,
         PrevTabAction,
         DismissOverlay,
@@ -116,6 +132,8 @@ pub fn bind_kangpos_keys(cx: &mut App) {
         KeyBinding::new("ctrl-b", ToggleTemplatesPane, None),
         KeyBinding::new("ctrl-\\", ToggleLeftRail, None),
         KeyBinding::new("ctrl-,", OpenSettingsAction, None),
+        KeyBinding::new("ctrl-h", OpenHistoryAction, None),
+        KeyBinding::new("ctrl-f", FocusResponseSearchAction, None),
         KeyBinding::new("ctrl-tab", NextTabAction, None),
         KeyBinding::new("ctrl-shift-tab", PrevTabAction, None),
         KeyBinding::new("escape", DismissOverlay, None),
@@ -228,9 +246,33 @@ pub struct KangPosView {
     response_pane_visible: bool,
     response_tab: ResponseTab,
     response_pretty: bool,
+    response_body_view_mode: ResponseBodyViewMode,
+    response_filter_bar_open: bool,
+    response_json_path_input: Entity<InputState>,
+    _response_json_path_sub: Subscription,
+    response_json_path_query: String,
+    response_json_path_status: Option<String>,
+    response_json_path_error: Option<String>,
+    response_search_input: Entity<InputState>,
+    _response_search_sub: Subscription,
+    response_search_query: String,
+    response_search_matches: Vec<(usize, usize)>,
+    response_search_index: usize,
+    response_parsed_json: Option<serde_json::Value>,
+    response_table: Option<JsonTable>,
+    response_table_sort_col: Option<usize>,
+    response_table_sort_asc: bool,
+    response_rendered_text: String,
+    previous_responses: HashMap<String, StoredResponse>,
+    diff_changes_only: bool,
+    response_diff_cache: Option<ResponseDiff>,
     request_section: RequestSection,
     script_tab: ScriptTab,
     method_dropdown_open: bool,
+    inputs_panel_mode: InputsPanelMode,
+    open_param_dropdown: Option<String>,
+    open_param_type_picker: Option<usize>,
+    revealed_secret_params: HashSet<String>,
     footer_space_offset: usize,
 
     // Templates pane (schema pane slot)
@@ -261,6 +303,7 @@ pub struct KangPosView {
     pub prompt_modal: Option<PromptModalState>,
     pub import_modal: Option<ImportModalState>,
     pub settings_page: Option<SettingsPageState>,
+    pub history_page: Option<HistoryPageState>,
 
     // Inline tab rename
     renaming_tab_id: Option<String>,
@@ -273,6 +316,7 @@ pub struct KangPosView {
     space_switch_dir: f32,
     tab_switch_gen: u64,
     status_notice: Option<String>,
+    last_db_data_version: i64,
     _bounds_sub: Subscription,
 }
 
@@ -362,9 +406,11 @@ impl KangPosView {
                 url: "{{baseUrl}}/posts/{{postId}}".into(),
                 params: vec![TemplateParam {
                     name: "postId".into(),
+                    label: None,
                     default: "1".into(),
                     required: true,
                     description: Some("Post ID to fetch".into()),
+                    placeholder: None,
                     input_type: None,
                     options: None,
                 }],
@@ -456,9 +502,11 @@ impl KangPosView {
                 &initial_env_vars,
             )));
 
+        let empty_revealed = HashSet::new();
         let (request_editors, editor_subs, query_subs) = build_request_editors(
             &active_request,
             &active_param_values,
+            &empty_revealed,
             Arc::clone(&var_completion_snapshot),
             window,
             cx,
@@ -473,8 +521,39 @@ impl KangPosView {
         let response_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("json")
-                .default_value(initial_resp_text)
+                .default_value(initial_resp_text.clone())
         });
+        let response_json_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("JSONPath filter, e.g. $.data[*].name")
+        });
+        let _response_json_path_sub = cx.subscribe_in(
+            &response_json_path_input,
+            window,
+            |this, entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.response_json_path_query = entity.read(cx).value().to_string();
+                    this.response_table_sort_col = None;
+                    this.recompute_response_tools(Some(window), cx);
+                }
+            },
+        );
+        let response_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in response…"));
+        let _response_search_sub = cx.subscribe_in(
+            &response_search_input,
+            window,
+            |this, entity, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.response_search_query = entity.read(cx).value().to_string();
+                    this.refresh_response_search_matches(true, Some(window), cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    let delta = if *shift { -1 } else { 1 };
+                    this.step_response_search_match(delta, window, cx);
+                }
+                _ => {}
+            },
+        );
 
         let templates_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter templates, folders, URL…"));
@@ -548,6 +627,7 @@ impl KangPosView {
             }
         });
 
+        let initial_db_data_version = db.data_version().unwrap_or(0);
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             db,
@@ -591,9 +671,33 @@ impl KangPosView {
             response_pane_visible,
             response_tab: ResponseTab::Body,
             response_pretty: true,
+            response_body_view_mode: ResponseBodyViewMode::Code,
+            response_filter_bar_open: false,
+            response_json_path_input,
+            _response_json_path_sub,
+            response_json_path_query: String::new(),
+            response_json_path_status: None,
+            response_json_path_error: None,
+            response_search_input,
+            _response_search_sub,
+            response_search_query: String::new(),
+            response_search_matches: Vec::new(),
+            response_search_index: 0,
+            response_parsed_json: None,
+            response_table: None,
+            response_table_sort_col: None,
+            response_table_sort_asc: true,
+            response_rendered_text: initial_resp_text,
+            previous_responses: HashMap::new(),
+            diff_changes_only: true,
+            response_diff_cache: None,
             request_section: RequestSection::Query,
             script_tab: ScriptTab::Before,
             method_dropdown_open: false,
+            inputs_panel_mode: InputsPanelMode::Normal,
+            open_param_dropdown: None,
+            open_param_type_picker: None,
+            revealed_secret_params: HashSet::new(),
             footer_space_offset: 0,
             templates_pane,
             _templates_filter_input: templates_filter_input,
@@ -620,6 +724,7 @@ impl KangPosView {
             prompt_modal: None,
             import_modal: None,
             settings_page: None,
+            history_page: None,
             renaming_tab_id: None,
             rename_tab_input,
             _rename_tab_sub,
@@ -628,9 +733,11 @@ impl KangPosView {
             space_switch_dir: 1.0,
             tab_switch_gen: 0,
             status_notice: None,
+            last_db_data_version: initial_db_data_version,
             _bounds_sub,
         };
         view.rebuild_template_rows(cx);
+        view.recompute_response_tools(Some(window), cx);
         view.sync_pdf_viewer(cx);
         view.sync_image_viewer(cx);
         view.focus_handle.focus(window, cx);
@@ -668,6 +775,37 @@ impl KangPosView {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .detach();
+
+        // Poll SQLite PRAGMA data_version so external writers (e.g. kangpos-mcp)
+        // trigger a live refresh without spurious reloads from our own writes.
+        let db_for_poll = Arc::clone(&view.db);
+        let mut last_seen_version = initial_db_data_version;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1200))
+                    .await;
+                if weak.upgrade().is_none() {
+                    break;
+                }
+                if let Ok(ver) = db_for_poll.data_version()
+                    && ver != last_seen_version
+                {
+                    last_seen_version = ver;
+                    let res = weak.update(cx, |this, cx| {
+                        this.last_db_data_version = ver;
+                        this.reload_active_space_data(cx);
+                        if this.history_page.is_some() {
+                            this.refresh_history_entries(cx);
+                        }
+                    });
+                    if res.is_err() {
+                        break;
+                    }
                 }
             }
         })
@@ -901,6 +1039,7 @@ impl KangPosView {
         let (editors, subs, query_subs) = build_request_editors(
             &self.active_request,
             &self.active_param_values,
+            &self.revealed_secret_params,
             Arc::clone(&self.var_completion_snapshot),
             window,
             cx,
@@ -978,22 +1117,382 @@ impl KangPosView {
     }
 
     fn sync_response_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self
+        self.recompute_response_tools(Some(window), cx);
+    }
+
+    fn apply_env_mutations(
+        &mut self,
+        mutations: &BTreeMap<String, Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if mutations.is_empty() {
+            return;
+        }
+        let Some(active_env) = self.active_environment().cloned() else {
+            return;
+        };
+        let mut vars = env_variables_from_value(&active_env.variables);
+        for (key, maybe_val) in mutations {
+            match maybe_val {
+                Some(val) => {
+                    if let Some(existing) = vars.iter_mut().find(|v| v.key == *key) {
+                        existing.value = val.clone();
+                        existing.enabled = true;
+                    } else {
+                        vars.push(EnvVariable {
+                            key: key.clone(),
+                            value: val.clone(),
+                            enabled: true,
+                            secret: None,
+                        });
+                    }
+                }
+                None => {
+                    vars.retain(|v| v.key != *key);
+                }
+            }
+        }
+        let new_val = env_variables_to_value(&vars);
+        let db = Arc::clone(&self.db);
+        let env_id = active_env.id.clone();
+        let res = self.sync_manager.exclusive(|| {
+            let updated = db.update_environment(
+                &env_id,
+                UpdateEnvironmentInput {
+                    name: None,
+                    variables: Some(new_val),
+                },
+            )?;
+            let _ = sync::write_environment(&db, &updated.id);
+            Ok::<_, kangpos_core::storage::StorageError>(updated)
+        });
+        if let Ok(updated) = res
+            && let Some(slot) = self.environments.iter_mut().find(|e| e.id == updated.id)
+        {
+            *slot = updated;
+        }
+        self.sync_var_completion_snapshot();
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_send_history(
+        &self,
+        space_id: String,
+        tab_id: String,
+        template_id: Option<String>,
+        template_name: Option<String>,
+        request: &RequestSpec,
+        param_values: &ParamValues,
+        stored: &StoredResponse,
+    ) {
+        let (status, status_text, duration_ms, size_bytes) = match &stored.response {
+            Some(r) => (
+                Some(r.status),
+                r.status_text.clone(),
+                r.duration_ms as u64,
+                r.size_bytes as u64,
+            ),
+            None => (None, String::new(), 0, 0),
+        };
+        let _ = self.db.record_history_entry(CreateHistoryInput {
+            space_id,
+            tab_id: Some(tab_id),
+            template_id,
+            template_name,
+            method: stored.method.clone(),
+            url: stored.url.clone(),
+            status,
+            status_text,
+            duration_ms,
+            size_bytes,
+            error: stored.error.clone(),
+            request: request.to_value(),
+            param_values: param_values_to_value(param_values),
+            response: Some(stored.to_value()),
+            sent_at: stored.sent_at.clone(),
+        });
+    }
+
+    fn recompute_response_tools(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let raw_body = self
             .active_response
             .as_ref()
             .and_then(|s| s.response.as_ref())
-            .and_then(|r| r.body.as_deref())
-            .map(|b| {
-                if self.response_pretty {
-                    pretty_format_json(b).unwrap_or_else(|| b.to_string())
+            .and_then(|r| {
+                if r.is_pdf() || r.is_image() {
+                    None
                 } else {
-                    b.to_string()
+                    r.body.as_deref()
+                }
+            });
+
+        let Some(body) = raw_body else {
+            self.response_parsed_json = None;
+            self.response_table = None;
+            self.response_json_path_status = None;
+            self.response_json_path_error = None;
+            self.response_rendered_text.clear();
+            self.response_search_matches.clear();
+            self.response_search_index = 0;
+            if self.response_body_view_mode == ResponseBodyViewMode::Table {
+                self.response_body_view_mode = ResponseBodyViewMode::Code;
+            }
+            self.recompute_response_diff();
+            if let Some(win) = window {
+                self.response_editor.update(cx, |ed, cx| {
+                    ed.set_value(String::new(), win, cx);
+                });
+            } else {
+                self.pending_response_text_update(String::new(), cx);
+            }
+            cx.notify();
+            return;
+        };
+
+        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+        let mut display_text = if self.response_pretty {
+            pretty_format_json(body).unwrap_or_else(|| body.to_string())
+        } else {
+            body.to_string()
+        };
+
+        if let Some(root) = &parsed {
+            let expr = self.response_json_path_query.trim();
+            if expr.is_empty() {
+                self.response_json_path_error = None;
+                self.response_json_path_status = None;
+                self.response_table = extract_json_table(root);
+            } else {
+                match evaluate_json_path(root, expr) {
+                    Ok(filtered) => {
+                        self.response_json_path_error = None;
+                        self.response_json_path_status = Some(match &filtered {
+                            serde_json::Value::Array(arr) => format!("{} items", arr.len()),
+                            serde_json::Value::Object(map) => format!("{} keys", map.len()),
+                            serde_json::Value::Null => "null".into(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(_) => "string".into(),
+                        });
+                        display_text = if self.response_pretty {
+                            serde_json::to_string_pretty(&filtered)
+                                .unwrap_or_else(|_| filtered.to_string())
+                        } else {
+                            serde_json::to_string(&filtered)
+                                .unwrap_or_else(|_| filtered.to_string())
+                        };
+                        self.response_table = extract_json_table(&filtered);
+                    }
+                    Err(err) => {
+                        self.response_json_path_error = Some(err);
+                        self.response_json_path_status = None;
+                        self.response_table = extract_json_table(root);
+                    }
+                }
+            }
+        } else {
+            self.response_json_path_error = None;
+            self.response_json_path_status = None;
+            self.response_table = None;
+            if self.response_body_view_mode == ResponseBodyViewMode::Table {
+                self.response_body_view_mode = ResponseBodyViewMode::Code;
+            }
+        }
+
+        self.response_parsed_json = parsed;
+        if self.response_table.is_none()
+            && self.response_body_view_mode == ResponseBodyViewMode::Table
+        {
+            self.response_body_view_mode = ResponseBodyViewMode::Code;
+        }
+        self.response_rendered_text = display_text.clone();
+        self.recompute_response_diff();
+        if let Some(win) = window {
+            self.response_editor.update(cx, |ed, cx| {
+                ed.set_value(display_text, win, cx);
+            });
+            self.refresh_response_search_matches(false, Some(win), cx);
+        } else {
+            self.pending_response_text_update(display_text, cx);
+            self.refresh_response_search_matches(false, None, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_response_search_matches(
+        &mut self,
+        jump: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.response_search_matches =
+            find_text_matches(&self.response_rendered_text, &self.response_search_query);
+        if self.response_search_matches.is_empty()
+            || jump
+            || self.response_search_index >= self.response_search_matches.len()
+        {
+            self.response_search_index = 0;
+        }
+        if jump && !self.response_search_matches.is_empty() {
+            self.focus_current_search_match(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_current_search_match(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(&(start, end)) = self.response_search_matches.get(self.response_search_index)
+        else {
+            return;
+        };
+        let (line, col) = byte_offset_to_position(&self.response_rendered_text, start);
+        let editor = self.response_editor.clone();
+        if let Some(win) = window {
+            editor.update(cx, |ed, cx| {
+                ed.set_cursor_position(Position::new(line, col), win, cx);
+                ed.set_selected_range(start..end, cx);
+            });
+        } else if let Some(handle) = cx.windows().into_iter().next() {
+            let _ = handle.update(cx, |_, win, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.set_cursor_position(Position::new(line, col), win, cx);
+                    ed.set_selected_range(start..end, cx);
+                });
+            });
+        }
+    }
+
+    pub fn toggle_response_filter_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.response_filter_bar_open = !self.response_filter_bar_open;
+        if self.response_filter_bar_open {
+            if self.response_parsed_json.is_some()
+                && self.response_body_view_mode == ResponseBodyViewMode::Table
+            {
+                self.response_json_path_input
+                    .update(cx, |inp, cx| inp.focus(window, cx));
+            } else {
+                self.response_search_input
+                    .update(cx, |inp, cx| inp.focus(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_response_search_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_response.is_none() || !self.response_pane_visible {
+            return;
+        }
+        self.response_tab = ResponseTab::Body;
+        self.response_filter_bar_open = true;
+        self.response_search_input
+            .update(cx, |inp, cx| inp.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn set_response_body_view_mode(
+        &mut self,
+        mode: ResponseBodyViewMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.response_body_view_mode = mode;
+        cx.notify();
+    }
+
+    pub fn set_diff_changes_only(&mut self, changes_only: bool, cx: &mut Context<Self>) {
+        if self.diff_changes_only != changes_only {
+            self.diff_changes_only = changes_only;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_previous_response(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.active_tab_id.as_deref() {
+            self.previous_responses.remove(tab_id);
+        }
+        self.response_diff_cache = None;
+        if self.response_body_view_mode == ResponseBodyViewMode::Diff {
+            self.response_body_view_mode = ResponseBodyViewMode::Code;
+        }
+        cx.notify();
+    }
+
+    fn recompute_response_diff(&mut self) {
+        fn text_body(stored: &StoredResponse) -> Option<&str> {
+            stored.response.as_ref().and_then(|r| {
+                if r.is_pdf() || r.is_image() {
+                    None
+                } else {
+                    r.body.as_deref()
                 }
             })
-            .unwrap_or_default();
-        self.response_editor.update(cx, |ed, cx| {
-            ed.set_value(text, window, cx);
+        }
+        let next_diff = self
+            .active_tab_id
+            .as_deref()
+            .and_then(|id| self.previous_responses.get(id))
+            .and_then(text_body)
+            .zip(self.active_response.as_ref().and_then(text_body))
+            .map(|(prev_body, curr_body)| {
+                let old_norm = normalize_body_for_diff(prev_body, self.response_pretty);
+                let new_norm = normalize_body_for_diff(curr_body, self.response_pretty);
+                diff_lines(&old_norm, &new_norm)
+            });
+        self.response_diff_cache = next_diff;
+        if self.response_diff_cache.is_none()
+            && self.response_body_view_mode == ResponseBodyViewMode::Diff
+        {
+            self.response_body_view_mode = ResponseBodyViewMode::Code;
+        }
+    }
+
+    pub fn clear_response_json_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.response_json_path_query.clear();
+        self.response_table_sort_col = None;
+        self.response_json_path_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
         });
+        self.recompute_response_tools(Some(window), cx);
+    }
+
+    pub fn clear_response_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.response_search_query.clear();
+        self.response_search_matches.clear();
+        self.response_search_index = 0;
+        self.response_search_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn step_response_search_match(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.response_search_matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.response_search_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.response_search_index = next;
+        self.focus_current_search_match(Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn toggle_response_table_sort(&mut self, col_idx: usize, cx: &mut Context<Self>) {
+        if self.response_table_sort_col == Some(col_idx) {
+            if self.response_table_sort_asc {
+                self.response_table_sort_asc = false;
+            } else {
+                self.response_table_sort_col = None;
+                self.response_table_sort_asc = true;
+            }
+        } else {
+            self.response_table_sort_col = Some(col_idx);
+            self.response_table_sort_asc = true;
+        }
+        cx.notify();
     }
 
     // ---- Space & Tab switching ----
@@ -1078,8 +1577,15 @@ impl KangPosView {
         self.active_param_values = params;
         self.active_response = resp;
         self.response_pane_visible = self.active_response.is_some();
+        self.response_tab = ResponseTab::Body;
+        self.response_table_sort_col = None;
         self.method_dropdown_open = false;
+        self.inputs_panel_mode = InputsPanelMode::Normal;
+        self.open_param_dropdown = None;
+        self.open_param_type_picker = None;
+        self.revealed_secret_params.clear();
         self.sync_editors_to_active_tab(window, cx);
+        self.recompute_response_diff();
         self.sync_pdf_viewer(cx);
         self.sync_image_viewer(cx);
         cx.notify();
@@ -1139,6 +1645,7 @@ impl KangPosView {
     pub fn close_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.active_tab_id.as_deref() == Some(tab_id);
         let old_idx = self.tabs.iter().position(|t| t.id == tab_id).unwrap_or(0);
+        self.previous_responses.remove(tab_id);
         let _ = self.db.delete_tab(tab_id);
         self.tabs = self.db.list_tabs(&self.active_space_id).unwrap_or_default();
         if self.tabs.is_empty() {
@@ -1301,6 +1808,260 @@ impl KangPosView {
             .list_templates(&self.active_space_id)
             .unwrap_or_default();
         self.rebuild_template_rows(cx);
+    }
+
+    pub fn move_template_to_folder(
+        &mut self,
+        template_id: &str,
+        target_folder: &str,
+        before_template_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if before_template_id == Some(template_id) {
+            return;
+        }
+        let Some(dragged) = self.templates.iter().find(|t| t.id == template_id).cloned() else {
+            return;
+        };
+        let dest_folder = normalize_folder_path(target_folder);
+        let folder_changed = dragged.folder != dest_folder;
+
+        let mut siblings: Vec<&Template> = self
+            .templates
+            .iter()
+            .filter(|t| t.id != template_id && normalize_folder_path(&t.folder) == dest_folder)
+            .collect();
+        siblings.sort_by(|a, b| {
+            a.sort_order.cmp(&b.sort_order).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        });
+
+        let mut ordered_ids: Vec<String> = siblings.iter().map(|t| t.id.clone()).collect();
+        let insert_idx = before_template_id
+            .and_then(|bid| ordered_ids.iter().position(|id| id == bid))
+            .unwrap_or(ordered_ids.len());
+        ordered_ids.insert(insert_idx, template_id.to_string());
+
+        let items: Vec<TemplateOrderInput> = ordered_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| TemplateOrderInput {
+                id,
+                folder: dest_folder.clone(),
+                sort_order: i as i64,
+            })
+            .collect();
+
+        let db = Arc::clone(&self.db);
+        let space_id = self.active_space_id.clone();
+        let moved_id = template_id.to_string();
+        let dest_for_sync = dest_folder.clone();
+        let res = self.sync_manager.exclusive(|| {
+            db.reorder_templates(&space_id, &items)?;
+            if folder_changed {
+                if !dest_for_sync.is_empty() {
+                    let _ = sync::ensure_folder_dir(&db, &space_id, &dest_for_sync);
+                }
+                let _ = sync::write_template(&db, &moved_id);
+            }
+            Ok::<_, kangpos_core::storage::StorageError>(())
+        });
+        if res.is_ok() {
+            if !dest_folder.is_empty() {
+                self.collapsed_folders.remove(&dest_folder);
+            }
+            self.templates = self
+                .db
+                .list_templates(&self.active_space_id)
+                .unwrap_or_default();
+            self.template_folders = self
+                .db
+                .list_template_folders(&self.active_space_id)
+                .unwrap_or_default();
+            self.rebuild_template_rows(cx);
+            if folder_changed {
+                let msg = if dest_folder.is_empty() {
+                    format!("Moved \"{}\" to root", dragged.name)
+                } else {
+                    format!("Moved \"{}\" to \"{}\"", dragged.name, dest_folder)
+                };
+                self.set_notice(msg, cx);
+            }
+        }
+    }
+
+    pub fn pin_and_reorder_template(
+        &mut self,
+        template_id: &str,
+        before_template_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dragged) = self.templates.iter().find(|t| t.id == template_id).cloned() else {
+            return;
+        };
+
+        let mut changed = false;
+        if !dragged.is_pinned
+            && self
+                .db
+                .update_template(
+                    template_id,
+                    UpdateTemplateInput {
+                        is_pinned: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .is_ok()
+        {
+            changed = true;
+        }
+
+        if let Some(bid) = before_template_id
+            && bid != template_id
+        {
+            let mut pinned: Vec<&Template> = self
+                .templates
+                .iter()
+                .filter(|t| t.is_pinned && t.id != template_id)
+                .collect();
+            pinned.sort_by(|a, b| {
+                a.sort_order.cmp(&b.sort_order).then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+            });
+            let folder_by_id: HashMap<&str, &str> = self
+                .templates
+                .iter()
+                .map(|t| (t.id.as_str(), t.folder.as_str()))
+                .collect();
+            let mut ordered_ids: Vec<String> = pinned.iter().map(|t| t.id.clone()).collect();
+            let insert_idx = ordered_ids
+                .iter()
+                .position(|id| id == bid)
+                .unwrap_or(ordered_ids.len());
+            ordered_ids.insert(insert_idx, template_id.to_string());
+            let items: Vec<TemplateOrderInput> = ordered_ids
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let folder = folder_by_id.get(id.as_str()).copied().unwrap_or("");
+                    TemplateOrderInput {
+                        id,
+                        folder: folder.to_string(),
+                        sort_order: i as i64,
+                    }
+                })
+                .collect();
+            if self
+                .db
+                .reorder_templates(&self.active_space_id, &items)
+                .is_ok()
+            {
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.pinned_templates_expanded = true;
+            self.templates = self
+                .db
+                .list_templates(&self.active_space_id)
+                .unwrap_or_default();
+            self.rebuild_template_rows(cx);
+        }
+    }
+
+    pub fn move_or_reorder_folder(
+        &mut self,
+        dragged_id: &str,
+        dragged_path: &str,
+        target_id: Option<&str>,
+        target_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if target_path == dragged_path || target_path.starts_with(&format!("{dragged_path} / ")) {
+            return;
+        }
+        let dragged_parent = folder_parent(dragged_path);
+        let target_parent = folder_parent(target_path);
+
+        if dragged_parent == target_parent {
+            let Some(tid) = target_id else {
+                return;
+            };
+            if tid == dragged_id {
+                return;
+            }
+            let mut ordered_ids: Vec<String> = self
+                .template_folders
+                .iter()
+                .filter(|f| f.id != dragged_id)
+                .map(|f| f.id.clone())
+                .collect();
+            let Some(insert_idx) = ordered_ids.iter().position(|id| id == tid) else {
+                return;
+            };
+            ordered_ids.insert(insert_idx, dragged_id.to_string());
+            if self
+                .db
+                .reorder_template_folders(&self.active_space_id, &ordered_ids)
+                .is_ok()
+            {
+                self.template_folders = self
+                    .db
+                    .list_template_folders(&self.active_space_id)
+                    .unwrap_or_default();
+                self.rebuild_template_rows(cx);
+            }
+        } else {
+            let leaf = folder_name(dragged_path);
+            if leaf.is_empty() {
+                return;
+            }
+            let new_path = if target_path.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{target_path} / {leaf}")
+            };
+            let db = Arc::clone(&self.db);
+            let space_id = self.active_space_id.clone();
+            let fid = dragged_id.to_string();
+            let new_path_clone = new_path.clone();
+            let res = self.sync_manager.exclusive(|| {
+                let renamed = db.rename_template_folder(&fid, &new_path_clone)?;
+                for tid in &renamed.moved_template_ids {
+                    let _ = sync::write_template(&db, tid);
+                }
+                let _ = sync::ensure_folder_dir(&db, &space_id, &renamed.folder.path);
+                let _ = sync::remove_folder_dir(&db, &space_id, &renamed.old_path);
+                Ok::<_, kangpos_core::storage::StorageError>(renamed)
+            });
+            match res {
+                Ok(renamed) => {
+                    if !target_path.is_empty() {
+                        self.collapsed_folders.remove(target_path);
+                    }
+                    self.templates = self
+                        .db
+                        .list_templates(&self.active_space_id)
+                        .unwrap_or_default();
+                    self.template_folders = self
+                        .db
+                        .list_template_folders(&self.active_space_id)
+                        .unwrap_or_default();
+                    self.rebuild_template_rows(cx);
+                    self.set_notice(format!("Moved folder to \"{}\"", renamed.folder.path), cx);
+                }
+                Err(err) => {
+                    self.set_notice(err.to_string(), cx);
+                }
+            }
+        }
     }
 
     pub fn delete_template(&mut self, template_id: &str, cx: &mut Context<Self>) {
@@ -1768,6 +2529,8 @@ impl KangPosView {
 
     pub fn set_request_section(&mut self, section: RequestSection, cx: &mut Context<Self>) {
         self.request_section = section;
+        self.open_param_dropdown = None;
+        self.open_param_type_picker = None;
         cx.notify();
     }
 
@@ -1776,11 +2539,174 @@ impl KangPosView {
         cx.notify();
     }
 
-    pub fn set_param_select_value(&mut self, name: &str, value: &str, cx: &mut Context<Self>) {
+    pub fn toggle_inputs_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.open_param_dropdown = None;
+        self.inputs_panel_mode = match self.inputs_panel_mode {
+            InputsPanelMode::Collapsed => InputsPanelMode::Normal,
+            InputsPanelMode::Normal | InputsPanelMode::Focused => InputsPanelMode::Collapsed,
+        };
+        cx.notify();
+    }
+
+    pub fn toggle_inputs_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.open_param_dropdown = None;
+        self.open_param_type_picker = None;
+        self.inputs_panel_mode = match self.inputs_panel_mode {
+            InputsPanelMode::Focused => InputsPanelMode::Normal,
+            InputsPanelMode::Normal | InputsPanelMode::Collapsed => InputsPanelMode::Focused,
+        };
+        cx.notify();
+    }
+
+    pub fn open_inputs_schema_tab(&mut self, cx: &mut Context<Self>) {
+        self.open_param_dropdown = None;
+        self.open_param_type_picker = None;
+        if self.inputs_panel_mode == InputsPanelMode::Focused {
+            self.inputs_panel_mode = InputsPanelMode::Normal;
+        }
+        self.request_section = RequestSection::Inputs;
+        cx.notify();
+    }
+
+    pub fn toggle_param_dropdown(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.open_param_type_picker = None;
+        self.method_dropdown_open = false;
+        if self.open_param_dropdown.as_deref() == Some(name) {
+            self.open_param_dropdown = None;
+        } else {
+            self.open_param_dropdown = Some(name.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn close_param_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.open_param_dropdown.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_param_type_picker(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.open_param_dropdown = None;
+        self.method_dropdown_open = false;
+        if self.open_param_type_picker == Some(idx) {
+            self.open_param_type_picker = None;
+        } else {
+            self.open_param_type_picker = Some(idx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_param_type_picker(&mut self, cx: &mut Context<Self>) {
+        if self.open_param_type_picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_secret_param_visibility(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revealed = if self.revealed_secret_params.remove(name) {
+            false
+        } else {
+            self.revealed_secret_params.insert(name.to_string());
+            true
+        };
+        if let Some(input) = self.request_editors.param_value_inputs.get(name) {
+            input.update(cx, |s, cx| {
+                s.set_masked(!revealed, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn set_param_value(
+        &mut self,
+        name: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active_param_values
             .insert(name.to_string(), value.to_string());
+        if let Some(input) = self.request_editors.param_value_inputs.get(name) {
+            let needs_update = input.read(cx).value().as_ref() != value;
+            if needs_update {
+                self.suppress_sync = true;
+                let v = value.to_string();
+                input.update(cx, |s, cx| {
+                    s.set_value(v, window, cx);
+                });
+                self.suppress_sync = false;
+            }
+        }
+        if let Some(ta) = self.request_editors.param_textarea_inputs.get(name) {
+            let needs_update = ta.read(cx).value().as_ref() != value;
+            if needs_update {
+                self.suppress_sync = true;
+                let v = value.to_string();
+                ta.update(cx, |s, cx| {
+                    s.set_value(v, window, cx);
+                });
+                self.suppress_sync = false;
+            }
+        }
+        self.sync_var_completion_snapshot();
         self.persist_active_tab();
         cx.notify();
+    }
+
+    pub fn reset_param_values_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_param_dropdown = None;
+        for p in &self.active_request.params {
+            self.active_param_values.remove(&p.name);
+        }
+        self.persist_active_tab();
+        self.sync_editors_to_active_tab(window, cx);
+        self.set_notice("Reset inputs to defaults", cx);
+    }
+
+    pub fn promote_unresolved_vars_to_params(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let env_vars = self.active_env_vars();
+        let vars: Vec<String> = kangpos_core::request::request_variables(&self.active_request)
+            .into_iter()
+            .filter(|name| {
+                !name.starts_with('$')
+                    && !self.active_request.params.iter().any(|p| p.name == *name)
+                    && kangpos_core::variables::env_lookup(&env_vars, name).is_none()
+            })
+            .collect();
+        if vars.is_empty() {
+            return;
+        }
+        let count = vars.len();
+        for name in vars {
+            self.active_request.params.push(TemplateParam {
+                name,
+                label: None,
+                default: String::new(),
+                required: false,
+                description: None,
+                placeholder: None,
+                input_type: Some(InputType::Text),
+                options: None,
+            });
+        }
+        self.persist_active_tab();
+        self.sync_editors_to_active_tab(window, cx);
+        self.set_notice(
+            format!(
+                "Added {count} input{} from {{{{vars}}}}",
+                if count == 1 { "" } else { "s" }
+            ),
+            cx,
+        );
     }
 
     pub fn add_unused_params_as_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1965,9 +2891,11 @@ impl KangPosView {
     pub fn add_param_def(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active_request.params.push(TemplateParam {
             name: format!("param{}", self.active_request.params.len() + 1),
+            label: None,
             default: String::new(),
             required: false,
             description: None,
+            placeholder: None,
             input_type: Some(InputType::Text),
             options: None,
         });
@@ -1980,19 +2908,36 @@ impl KangPosView {
         if idx < self.active_request.params.len() {
             let removed = self.active_request.params.remove(idx);
             self.active_param_values.remove(&removed.name);
+            self.revealed_secret_params.remove(&removed.name);
+            if self.open_param_dropdown.as_deref() == Some(removed.name.as_str()) {
+                self.open_param_dropdown = None;
+            }
+            self.open_param_type_picker = None;
             self.persist_active_tab();
             self.sync_editors_to_active_tab(window, cx);
             cx.notify();
         }
     }
 
-    pub fn toggle_param_def_type(&mut self, idx: usize, cx: &mut Context<Self>) {
+    pub fn set_param_def_type(
+        &mut self,
+        idx: usize,
+        ty: InputType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_param_type_picker = None;
         if let Some(p) = self.active_request.params.get_mut(idx) {
-            p.input_type = match p.input_type {
-                Some(InputType::Select) => Some(InputType::Text),
-                _ => Some(InputType::Select),
-            };
+            p.input_type = Some(ty);
+            if ty == InputType::Boolean {
+                let is_bool =
+                    |s: &str| s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false");
+                if !p.default.is_empty() && !is_bool(&p.default) {
+                    p.default = "false".into();
+                }
+            }
             self.persist_active_tab();
+            self.sync_editors_to_active_tab(window, cx);
             cx.notify();
         }
     }
@@ -2033,54 +2978,236 @@ impl KangPosView {
         }
 
         self.persist_active_tab();
+        let space_id = self.active_space_id.clone();
+        let active_tab_meta = self.active_tab();
+        let tpl_id = active_tab_meta.and_then(|t| t.template_id.clone());
+        let tpl_name = active_tab_meta.and_then(|t| t.template_name.clone());
+        let spec_snapshot = self.active_request.clone();
+        let params_snapshot = self.active_param_values.clone();
         let env_vars = self.active_env_vars();
-        let ctx = ResolveContext {
-            params: &self.active_request.params,
-            param_values: &self.active_param_values,
-            env: &env_vars,
-            locals: None,
-        };
-        let built = build_request(&self.active_request, &ctx);
-        if !built.unresolved.is_empty() {
-            self.set_notice(
-                format!("Unresolved variable(s): {}", built.unresolved.join(", ")),
-                cx,
-            );
+        let send_options = self.send_options;
+        let has_before = !spec_snapshot.scripts.before.trim().is_empty();
+        let has_after = !spec_snapshot.scripts.after.trim().is_empty();
+
+        // Fast path warning when no before script modifies variables.
+        if !has_before {
+            let ctx = ResolveContext {
+                params: &spec_snapshot.params,
+                param_values: &params_snapshot,
+                env: &env_vars,
+                locals: None,
+            };
+            let built_preview = build_request(&spec_snapshot, &ctx);
+            if !built_preview.unresolved.is_empty() {
+                self.set_notice(
+                    format!(
+                        "Unresolved variable(s): {}",
+                        built_preview.unresolved.join(", ")
+                    ),
+                    cx,
+                );
+            } else {
+                self.status_notice = None;
+            }
         } else {
             self.status_notice = None;
         }
 
         let request_id = uuid::Uuid::new_v4().to_string();
-        let send_input = to_send_input(&built, request_id.clone(), self.send_options);
-        let method_sent = built.method.clone();
-        let url_sent = built.url.clone();
-
         self.in_flight_tab_id = Some(tab_id.clone());
-        self.in_flight_request_id = Some(request_id);
+        self.in_flight_request_id = Some(request_id.clone());
         cx.notify();
 
         let http_state = Arc::clone(&self.http_state);
         let tokio_rt = Arc::clone(&self.tokio_rt);
 
         cx.spawn(async move |weak, cx| {
+            let mut working_spec = spec_snapshot.clone();
+            let mut working_env = env_vars.clone();
+            let mut local_vars: BTreeMap<String, String> = BTreeMap::new();
+            let mut combined_report = ScriptExecutionReport::default();
+
+            if has_before {
+                let script_text = working_spec.scripts.before.clone();
+                let req_for_script = working_spec.clone();
+                let params_for_script = params_snapshot.clone();
+                let env_for_script = working_env.clone();
+                let (btx, brx) = tokio::sync::oneshot::channel();
+                tokio_rt.spawn_blocking(move || {
+                    let out = run_before_script(
+                        &script_text,
+                        &req_for_script,
+                        &req_for_script.params,
+                        &params_for_script,
+                        &env_for_script,
+                    );
+                    let _ = btx.send(out);
+                });
+                let before_out = brx.await;
+                if let Ok(before_out) = before_out {
+                    let before_mutations = before_out.env_mutations.clone();
+                    if !before_mutations.is_empty() {
+                        for (k, mv) in &before_mutations {
+                            match mv {
+                                Some(v) => {
+                                    if let Some(ex) = working_env.iter_mut().find(|e| e.key == *k) {
+                                        ex.value = v.clone();
+                                        ex.enabled = true;
+                                    } else {
+                                        working_env.push(EnvVariable {
+                                            key: k.clone(),
+                                            value: v.clone(),
+                                            enabled: true,
+                                            secret: None,
+                                        });
+                                    }
+                                }
+                                None => working_env.retain(|e| e.key != *k),
+                            }
+                        }
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_env_mutations(&before_mutations, cx);
+                        });
+                    }
+                    combined_report = before_out.report;
+                    working_spec = before_out.request;
+                    local_vars = before_out.local_vars;
+
+                    if let Some(err_msg) = combined_report.before_error.clone() {
+                        let stored = StoredResponse {
+                            response: None,
+                            error: Some(format!("Before-request script failed: {err_msg}")),
+                            sent_at: Utc::now().to_rfc3339(),
+                            method: working_spec.method.as_str().to_string(),
+                            url: working_spec.url.clone(),
+                            truncated: false,
+                            script_report: Some(combined_report),
+                        };
+                        let _ = weak.update(cx, |this, cx| {
+                            this.in_flight_tab_id = None;
+                            this.in_flight_request_id = None;
+                            let prior = if this.active_tab_id.as_deref() == Some(tab_id.as_str()) {
+                                this.active_response.clone()
+                            } else {
+                                None
+                            }
+                            .or_else(|| {
+                                this.tabs
+                                    .iter()
+                                    .find(|t| t.id == tab_id)
+                                    .and_then(|t| t.response.as_ref())
+                                    .and_then(StoredResponse::from_value)
+                            });
+                            if let Some(prev) = prior {
+                                this.previous_responses.insert(tab_id.clone(), prev);
+                            }
+                            let stored_val = stored.to_value();
+                            if let Ok(updated) = this.db.update_tab(
+                                &tab_id,
+                                UpdateTabInput {
+                                    response: Some(Some(stored_val)),
+                                    ..Default::default()
+                                },
+                            ) && let Some(slot) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                            {
+                                *slot = updated;
+                            }
+                            this.record_send_history(
+                                space_id,
+                                tab_id.clone(),
+                                tpl_id,
+                                tpl_name,
+                                &spec_snapshot,
+                                &params_snapshot,
+                                &stored,
+                            );
+                            if this.active_tab_id.as_deref() == Some(tab_id.as_str()) {
+                                this.active_response = Some(stored);
+                                this.response_pane_visible = true;
+                                this.response_tab = ResponseTab::Console;
+                                this.recompute_response_tools(None, cx);
+                                this.sync_pdf_viewer(cx);
+                                this.sync_image_viewer(cx);
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+
+            let locals_ref = (!local_vars.is_empty()).then_some(&local_vars);
+            let ctx = ResolveContext {
+                params: &working_spec.params,
+                param_values: &params_snapshot,
+                env: &working_env,
+                locals: locals_ref,
+            };
+            let built = build_request(&working_spec, &ctx);
+            if has_before && !built.unresolved.is_empty() {
+                let unresolved_msg =
+                    format!("Unresolved variable(s): {}", built.unresolved.join(", "));
+                let _ = weak.update(cx, |this, cx| {
+                    this.set_notice(unresolved_msg, cx);
+                });
+            }
+
+            let send_input = to_send_input(&built, request_id, send_options);
+            let method_sent = built.method.clone();
+            let url_sent = built.url.clone();
+
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let http_for_task = Arc::clone(&http_state);
             tokio_rt.spawn(async move {
-                let res = http_send(&http_state, send_input).await;
+                let res = http_send(&http_for_task, send_input).await;
                 let _ = tx.send(res);
             });
             let outcome = rx
                 .await
                 .unwrap_or_else(|_| Err("HTTP worker dropped unexpectedly".into()));
 
-            let stored = match outcome {
-                Ok(resp) => StoredResponse {
-                    response: Some(resp),
-                    error: None,
-                    sent_at: Utc::now().to_rfc3339(),
-                    method: method_sent,
-                    url: url_sent,
-                    truncated: false,
-                },
+            let mut stored = match outcome {
+                Ok(resp) => {
+                    if has_after {
+                        let after_script = spec_snapshot.scripts.after.clone();
+                        let req_for_after = working_spec.clone();
+                        let resp_for_after = resp.clone();
+                        let params_for_after = params_snapshot.clone();
+                        let env_for_after = working_env.clone();
+                        let locals_for_after = local_vars.clone();
+                        let (atx, arx) = tokio::sync::oneshot::channel();
+                        tokio_rt.spawn_blocking(move || {
+                            let out = run_after_script(
+                                &after_script,
+                                &req_for_after,
+                                &resp_for_after,
+                                &req_for_after.params,
+                                &params_for_after,
+                                &env_for_after,
+                                &locals_for_after,
+                            );
+                            let _ = atx.send(out);
+                        });
+                        if let Ok(after_out) = arx.await {
+                            let after_mutations = after_out.env_mutations;
+                            if !after_mutations.is_empty() {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.apply_env_mutations(&after_mutations, cx);
+                                });
+                            }
+                            combined_report.merge_after(after_out.report);
+                        }
+                    }
+                    StoredResponse {
+                        response: Some(resp),
+                        error: None,
+                        sent_at: Utc::now().to_rfc3339(),
+                        method: method_sent,
+                        url: url_sent,
+                        truncated: false,
+                        script_report: (!combined_report.is_empty()).then_some(combined_report),
+                    }
+                }
                 Err(err) => StoredResponse {
                     response: None,
                     error: Some(err),
@@ -2088,12 +3215,37 @@ impl KangPosView {
                     method: method_sent,
                     url: url_sent,
                     truncated: false,
+                    script_report: (!combined_report.is_empty()).then_some(combined_report),
                 },
             };
+
+            // Normalize stored response report when empty.
+            if stored
+                .script_report
+                .as_ref()
+                .is_some_and(ScriptExecutionReport::is_empty)
+            {
+                stored.script_report = None;
+            }
 
             let _ = weak.update(cx, |this, cx| {
                 this.in_flight_tab_id = None;
                 this.in_flight_request_id = None;
+                let prior = if this.active_tab_id.as_deref() == Some(tab_id.as_str()) {
+                    this.active_response.clone()
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    this.tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.response.as_ref())
+                        .and_then(StoredResponse::from_value)
+                });
+                if let Some(prev) = prior {
+                    this.previous_responses.insert(tab_id.clone(), prev);
+                }
                 let stored_val = stored.to_value();
                 if let Ok(updated) = this.db.update_tab(
                     &tab_id,
@@ -2105,23 +3257,27 @@ impl KangPosView {
                 {
                     *slot = updated;
                 }
+                this.record_send_history(
+                    space_id,
+                    tab_id.clone(),
+                    tpl_id,
+                    tpl_name,
+                    &spec_snapshot,
+                    &params_snapshot,
+                    &stored,
+                );
                 if this.active_tab_id.as_deref() == Some(tab_id.as_str()) {
+                    let has_test_fail = stored
+                        .script_report
+                        .as_ref()
+                        .is_some_and(|r| r.failed_count() > 0);
                     this.active_response = Some(stored);
                     this.response_pane_visible = true;
-                    let body_text = this
-                        .active_response
-                        .as_ref()
-                        .and_then(|s| s.response.as_ref())
-                        .and_then(|r| r.body.as_deref())
-                        .map(|b| {
-                            if this.response_pretty {
-                                pretty_format_json(b).unwrap_or_else(|| b.to_string())
-                            } else {
-                                b.to_string()
-                            }
-                        })
-                        .unwrap_or_default();
-                    this.pending_response_text_update(body_text, cx);
+                    this.response_table_sort_col = None;
+                    if this.response_tab == ResponseTab::Tests && !has_test_fail {
+                        // Keep Tests tab visible if user was inspecting tests.
+                    }
+                    this.recompute_response_tools(None, cx);
                     this.sync_pdf_viewer(cx);
                     this.sync_image_viewer(cx);
                 }
@@ -2162,6 +3318,53 @@ impl KangPosView {
         let built = build_request(&self.active_request, &ctx);
         let curl = to_curl(&built);
         self.copy_text_to_clipboard(&curl, "Copied as cURL", cx);
+    }
+
+    pub fn import_curl_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            self.set_notice("Clipboard is empty", cx);
+            return;
+        };
+        let Some(text) = item.text() else {
+            self.set_notice("Clipboard does not contain text", cx);
+            return;
+        };
+        if !looks_like_curl(&text) {
+            self.set_notice("Clipboard text does not look like a cURL command", cx);
+            return;
+        }
+        let spec = match parse_curl(&text) {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_notice(format!("Could not parse cURL: {err}"), cx);
+                return;
+            }
+        };
+
+        let is_current_blank = self.active_tab().is_some_and(|t| {
+            t.template_id.is_none()
+                && self.active_request.url.trim().is_empty()
+                && self.active_response.is_none()
+        });
+
+        if is_current_blank {
+            self.active_request = spec;
+            self.active_param_values.clear();
+            self.sync_editors_to_active_tab(window, cx);
+            self.persist_active_tab();
+            self.set_notice("Imported cURL command", cx);
+        } else if let Ok(created) = self.db.create_tab(CreateTabInput {
+            space_id: self.active_space_id.clone(),
+            template_id: None,
+            template_name: None,
+            request: spec.to_value(),
+            param_values: json!({}),
+        }) {
+            let new_id = created.id.clone();
+            self.tabs.push(created);
+            self.select_tab_internal(Some(new_id), window, cx);
+            self.set_notice("Imported cURL into new tab", cx);
+        }
     }
 
     // ---- Response Pane actions ----
@@ -3268,6 +4471,7 @@ impl KangPosView {
             PaletteAction::UpdateTemplate => self.update_linked_template_from_tab(cx),
             PaletteAction::SaveAsTemplate => self.open_save_as_template_modal(window, cx),
             PaletteAction::CopyAsCurl => self.copy_active_as_curl(cx),
+            PaletteAction::ImportCurlFromClipboard => self.import_curl_from_clipboard(window, cx),
             PaletteAction::ToggleRail => self.toggle_rail(cx),
             PaletteAction::ToggleTemplatesPane => self.toggle_templates_pane(cx),
             PaletteAction::ToggleResponsePane => self.toggle_response_pane(cx),
@@ -3275,15 +4479,154 @@ impl KangPosView {
             PaletteAction::ImportFile => self.trigger_import_dialog(window, cx),
             PaletteAction::CreateSpace => self.open_new_space_modal(window, cx),
             PaletteAction::EditSpace => self.open_edit_space_modal(window, cx),
+            PaletteAction::OpenHistory => self.open_history_page(window, cx),
             PaletteAction::OpenSettings => self.open_settings_page(cx),
             PaletteAction::CheckForUpdates => self.check_for_updates_now(cx),
             PaletteAction::SetTheme(pref) => self.set_theme_preference(pref, window, cx),
         }
     }
 
+    // ---- Request History ----
+
+    pub fn open_history_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page = None;
+        let search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Filter by URL, method, template…"));
+        let _search_sub = cx.subscribe(&search_input, |this, entity, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let q = entity.read(cx).value().to_string();
+                if let Some(page) = this.history_page.as_mut() {
+                    page.search_query = q;
+                }
+                this.refresh_history_entries(cx);
+            }
+        });
+        let entries = self
+            .db
+            .list_history(
+                Some(&self.active_space_id),
+                "",
+                HistoryStatusFilter::All,
+                500,
+            )
+            .unwrap_or_default();
+        let selected_id = entries.first().map(|e| e.id.clone());
+        self.history_page = Some(HistoryPageState {
+            search_input,
+            search_query: String::new(),
+            all_spaces: false,
+            status_filter: HistoryStatusFilter::All,
+            entries,
+            selected_id,
+            _search_sub,
+        });
+        cx.notify();
+    }
+
+    pub fn close_history_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_page = None;
+        self.restore_focus(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_history_entries(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.history_page.as_mut() else {
+            return;
+        };
+        let scope = (!page.all_spaces).then_some(self.active_space_id.as_str());
+        let entries = self
+            .db
+            .list_history(scope, &page.search_query, page.status_filter, 500)
+            .unwrap_or_default();
+        if !page
+            .selected_id
+            .as_deref()
+            .is_some_and(|id| entries.iter().any(|e| e.id == id))
+        {
+            page.selected_id = entries.first().map(|e| e.id.clone());
+        }
+        page.entries = entries;
+        cx.notify();
+    }
+
+    pub fn set_history_scope(&mut self, all_spaces: bool, cx: &mut Context<Self>) {
+        if let Some(page) = self.history_page.as_mut() {
+            page.all_spaces = all_spaces;
+        }
+        self.refresh_history_entries(cx);
+    }
+
+    pub fn set_history_filter(&mut self, filter: HistoryStatusFilter, cx: &mut Context<Self>) {
+        if let Some(page) = self.history_page.as_mut() {
+            page.status_filter = filter;
+        }
+        self.refresh_history_entries(cx);
+    }
+
+    pub fn select_history_entry(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(page) = self.history_page.as_mut() {
+            page.selected_id = Some(id);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_history_entry(&mut self, id: String, cx: &mut Context<Self>) {
+        let _ = self.db.delete_history_entry(&id);
+        self.refresh_history_entries(cx);
+    }
+
+    pub fn clear_history_entries(&mut self, cx: &mut Context<Self>) {
+        let scope = self
+            .history_page
+            .as_ref()
+            .and_then(|p| (!p.all_spaces).then_some(self.active_space_id.as_str()));
+        let _ = self.db.clear_history(scope);
+        self.refresh_history_entries(cx);
+        self.set_notice("Cleared request history", cx);
+    }
+
+    pub fn open_history_entry_in_new_tab(
+        &mut self,
+        entry: &HistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_active_tab();
+        let req_val = entry.request.clone();
+        let param_val = entry.param_values.clone();
+        let resp_val = entry.response.clone();
+        if let Ok(created) = self.db.create_tab(CreateTabInput {
+            space_id: self.active_space_id.clone(),
+            template_id: entry.template_id.clone(),
+            template_name: entry.template_name.clone(),
+            request: req_val,
+            param_values: param_val,
+        }) {
+            let new_id = created.id.clone();
+            let final_tab = if let Some(resp) = resp_val {
+                self.db
+                    .update_tab(
+                        &new_id,
+                        UpdateTabInput {
+                            response: Some(Some(resp)),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_or(created)
+            } else {
+                created
+            };
+            self.tabs.push(final_tab);
+            self.history_page = None;
+            self.select_tab_internal(Some(new_id), window, cx);
+            self.set_notice("Opened history entry in new tab", cx);
+        }
+    }
+
     // ---- Settings ----
 
     pub fn open_settings_page(&mut self, cx: &mut Context<Self>) {
+        self.history_page = None;
         self.settings_page = Some(SettingsPageState::default());
         cx.notify();
     }
@@ -3745,7 +5088,7 @@ impl KangPosView {
                             })),
                     ),
             )
-            // Footer: Settings | Space Chips | Import
+            // Footer: Settings + History | Space Chips | Import
             .child(
                 h_flex()
                     .h(px(44.0))
@@ -3753,23 +5096,49 @@ impl KangPosView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .id("footer-settings-btn")
-                            .size(px(28.0))
+                        h_flex()
                             .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(arc.tab_hover_bg))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_settings_page(cx);
-                            }))
+                            .gap(px(2.0))
                             .child(
-                                Icon::new(IconName::Settings)
-                                    .size(px(14.0))
-                                    .text_color(arc.chrome_text_muted),
+                                div()
+                                    .id("footer-settings-btn")
+                                    .size(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(arc.tab_hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_page(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Settings)
+                                            .size(px(14.0))
+                                            .text_color(arc.chrome_text_muted),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("footer-history-btn")
+                                    .size(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(arc.tab_hover_bg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_history_page(window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Clock)
+                                            .size(px(14.0))
+                                            .text_color(arc.chrome_text_muted),
+                                    ),
                             ),
                     )
                     .child(
@@ -4448,27 +5817,62 @@ impl KangPosView {
                                         &self.active_param_values,
                                         &env_vars,
                                         &self.request_editors,
-                                        self.request_section,
-                                        self.script_tab,
-                                        self.method_dropdown_open,
-                                        is_sending,
+                                        RequestPaneState {
+                                            active_section: self.request_section,
+                                            active_script_tab: self.script_tab,
+                                            method_dropdown_open: self.method_dropdown_open,
+                                            inputs_panel_mode: self.inputs_panel_mode,
+                                            open_param_dropdown:
+                                                self.open_param_dropdown.as_deref(),
+                                            open_param_type_picker: self.open_param_type_picker,
+                                            revealed_secret_params: &self.revealed_secret_params,
+                                            is_sending,
+                                        },
                                         arc,
                                         palette,
                                         cx,
                                     )),
                                 ))
                                 .child(resizable_panel().size(px(320.0)).child(
-                                    div().size_full().pt(px(5.0)).child(render_response_pane(
-                                        stored,
-                                        &self.response_editor,
-                                        self.pdf_viewer.as_ref(),
-                                        self.image_viewer.as_ref(),
-                                        self.response_tab,
-                                        self.response_pretty,
-                                        arc,
-                                        palette,
-                                        cx,
-                                    )),
+                                    div().size_full().pt(px(5.0)).child(
+                                        render_response_pane(
+                                            stored,
+                                            &self.response_editor,
+                                            self.pdf_viewer.as_ref(),
+                                            self.image_viewer.as_ref(),
+                                            self.response_tab,
+                                            self.response_pretty,
+                                            ResponseToolsProps {
+                                                body_view_mode: self.response_body_view_mode,
+                                                filter_bar_open: self.response_filter_bar_open,
+                                                is_json_response:
+                                                    self.response_parsed_json.is_some(),
+                                                json_path_input: &self.response_json_path_input,
+                                                json_path_query: &self.response_json_path_query,
+                                                json_path_status:
+                                                    self.response_json_path_status.as_deref(),
+                                                json_path_error:
+                                                    self.response_json_path_error.as_deref(),
+                                                search_input: &self.response_search_input,
+                                                search_query: &self.response_search_query,
+                                                search_match_count:
+                                                    self.response_search_matches.len(),
+                                                search_match_index: self.response_search_index,
+                                                table: self.response_table.as_ref(),
+                                                table_sort_col: self.response_table_sort_col,
+                                                table_sort_asc: self.response_table_sort_asc,
+                                                previous_response:
+                                                    self.active_tab_id.as_deref().and_then(|id| {
+                                                        self.previous_responses.get(id)
+                                                    }),
+                                                diff: self.response_diff_cache.as_ref(),
+                                                diff_changes_only: self.diff_changes_only,
+                                            },
+                                            arc,
+                                            palette,
+                                            cx,
+                                        ),
+                                    ),
                                 ))
                                 .into_any_element()
                         } else {
@@ -4477,10 +5881,16 @@ impl KangPosView {
                                 &self.active_param_values,
                                 &env_vars,
                                 &self.request_editors,
-                                self.request_section,
-                                self.script_tab,
-                                self.method_dropdown_open,
-                                is_sending,
+                                RequestPaneState {
+                                    active_section: self.request_section,
+                                    active_script_tab: self.script_tab,
+                                    method_dropdown_open: self.method_dropdown_open,
+                                    inputs_panel_mode: self.inputs_panel_mode,
+                                    open_param_dropdown: self.open_param_dropdown.as_deref(),
+                                    open_param_type_picker: self.open_param_type_picker,
+                                    revealed_secret_params: &self.revealed_secret_params,
+                                    is_sending,
+                                },
                                 arc,
                                 palette,
                                 cx,
@@ -4925,6 +6335,14 @@ impl Render for KangPosView {
             .on_action(cx.listener(|this, _: &OpenSettingsAction, _, cx| {
                 this.open_settings_page(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenHistoryAction, window, cx| {
+                this.open_history_page(window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &FocusResponseSearchAction, window, cx| {
+                    this.open_response_search_bar(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &NextTabAction, window, cx| {
                 if this.tabs.len() > 1
                     && let Some(idx) = this
@@ -4968,6 +6386,10 @@ impl Render for KangPosView {
                     this.env_dropdown_open = false;
                     this.restore_focus(window, cx);
                     cx.notify();
+                } else if this.open_param_dropdown.is_some() {
+                    this.close_param_dropdown(cx);
+                } else if this.open_param_type_picker.is_some() {
+                    this.close_param_type_picker(cx);
                 } else if this.method_dropdown_open {
                     this.close_method_dropdown(cx);
                 } else if this.renaming_tab_id.is_some() {
@@ -4976,6 +6398,8 @@ impl Render for KangPosView {
                     cx.notify();
                 } else if this.settings_page.is_some() {
                     this.close_settings_page(window, cx);
+                } else if this.history_page.is_some() {
+                    this.close_history_page(window, cx);
                 }
             }))
             .relative()
@@ -5031,160 +6455,208 @@ impl Render for KangPosView {
                         ),
                 )
             })
-            .when(self.settings_page.is_none(), |el| {
-                el.when(self.rail_open, |el| {
-                    el.child(self.render_left_rail(
-                        active_space.as_ref(),
-                        active_tab.as_ref(),
-                        arc,
-                        palette,
-                        window,
-                        cx,
-                    ))
-                })
-                .child(
+            .when_some(self.history_page.as_ref(), |el, page| {
+                let space_names: HashMap<String, String> = self
+                    .spaces
+                    .iter()
+                    .map(|s| (s.id.clone(), s.name.clone()))
+                    .collect();
+                el.child(
                     v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
+                        .size_full()
                         .overflow_hidden()
-                        .child({
-                            let collapsed_ctx = (!self.rail_open).then(|| {
-                                let name = active_space
-                                    .as_ref()
-                                    .map(|s| s.name.clone())
-                                    .unwrap_or_else(|| "Workspace".into());
-                                let env = self.active_environment().map(|e| e.name.clone());
-                                h_flex()
-                                    .id("arc-collapsed-ctx-pill")
-                                    .h(px(26.0))
-                                    .px(px(10.0))
-                                    .ml(px(4.0))
-                                    .rounded(px(8.0))
-                                    .bg(arc.url_bar_bg)
-                                    .border_1()
-                                    .border_color(arc.url_bar_border)
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(arc.url_bar_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_rail(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(arc.chrome_text)
-                                            .child(name),
-                                    )
-                                    .when_some(env, |pill, e| {
-                                        pill.child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(arc.chrome_text_muted)
-                                                .child(format!("/ {e}")),
-                                        )
-                                    })
-                                    .into_any_element()
-                            });
-                            render_arc_studio_top_chrome(
-                                self.rail_open,
-                                &self.app_icon,
-                                collapsed_ctx,
-                                arc,
-                                window,
-                                cx,
-                                cx.listener(|this, _, _, cx| this.toggle_rail(cx)),
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_command_palette(PaletteMode::Commands, window, cx);
-                                }),
-                            )
-                        })
+                        .child(render_app_title_bar(
+                            "history",
+                            IconName::ArrowLeft,
+                            &self.app_icon,
+                            "Request History",
+                            arc,
+                            palette,
+                            window,
+                            cx,
+                            cx.listener(|this, _, window, cx| {
+                                this.close_history_page(window, cx);
+                            }),
+                        ))
                         .child(
-                            v_flex()
+                            div()
                                 .flex_1()
                                 .min_h_0()
-                                .mr(px(ARC_FRAME_INSET))
+                                .mx(px(ARC_FRAME_INSET))
                                 .mb(px(ARC_FRAME_INSET))
-                                .when(!self.rail_open, |f| f.ml(px(ARC_FRAME_INSET)))
                                 .rounded(px(ARC_CANVAS_RADIUS))
                                 .bg(arc.canvas_bg)
                                 .border_1()
                                 .border_color(arc.canvas_border)
                                 .shadow_sm()
                                 .overflow_hidden()
-                                .child({
-                                    let main_surface = self
-                                        .render_main_surface(
-                                            active_tab.as_ref(),
-                                            arc,
-                                            palette,
-                                            window,
-                                            cx,
-                                        )
-                                        .into_any_element();
-                                    let center: AnyElement = if self.templates_pane_open {
-                                        let width = self.templates_pane_width.clamp(240.0, 480.0);
-                                        let weak = cx.entity().downgrade();
-                                        let drawer = self
-                                            .render_templates_drawer(arc, palette, cx)
-                                            .into_any_element();
-                                        h_resizable("templates-workspace-split")
-                                            .on_resize(move |state, _, cx| {
-                                                if let Some(&w) = state.read(cx).sizes().first() {
-                                                    let next = f32::from(w).clamp(240.0, 480.0);
-                                                    let _ = weak.update(cx, |this, _| {
-                                                        this.templates_pane_width = next;
-                                                        let _ = this.db.set_app_state(
-                                                            "templates_pane_width",
-                                                            &json!(next),
-                                                        );
-                                                    });
-                                                }
-                                            })
-                                            .child(
-                                                resizable_panel()
-                                                    .fixed()
-                                                    .size(px(width))
-                                                    .size_range(px(240.0)..px(480.0))
-                                                    .child(drawer),
-                                            )
-                                            .child(
-                                                resizable_panel()
-                                                    .size_range(px(360.0)..Pixels::MAX)
-                                                    .child(main_surface),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        main_surface
-                                    };
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .w_full()
-                                        .overflow_hidden()
-                                        .child(center)
-                                })
-                                .child(self.render_status_bar(
-                                    active_space.as_ref(),
-                                    arc,
-                                    palette,
-                                    cx,
-                                )),
+                                .child(render_history_page(page, &space_names, arc, palette, cx)),
                         ),
                 )
-                .when(self.workspace_dropdown_open, |el| {
-                    el.child(self.render_workspace_flyout(arc, palette, cx))
-                })
-                .when(self.env_dropdown_open, |el| {
-                    el.child(self.render_env_flyout(arc, palette, cx))
-                })
             })
+            .when(
+                self.settings_page.is_none() && self.history_page.is_none(),
+                |el| {
+                    el.when(self.rail_open, |el| {
+                        el.child(self.render_left_rail(
+                            active_space.as_ref(),
+                            active_tab.as_ref(),
+                            arc,
+                            palette,
+                            window,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child({
+                                let collapsed_ctx = (!self.rail_open).then(|| {
+                                    let name = active_space
+                                        .as_ref()
+                                        .map(|s| s.name.clone())
+                                        .unwrap_or_else(|| "Workspace".into());
+                                    let env = self.active_environment().map(|e| e.name.clone());
+                                    h_flex()
+                                        .id("arc-collapsed-ctx-pill")
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .ml(px(4.0))
+                                        .rounded(px(8.0))
+                                        .bg(arc.url_bar_bg)
+                                        .border_1()
+                                        .border_color(arc.url_bar_border)
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(arc.url_bar_hover))
+                                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_rail(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(arc.chrome_text)
+                                                .child(name),
+                                        )
+                                        .when_some(env, |pill, e| {
+                                            pill.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(arc.chrome_text_muted)
+                                                    .child(format!("/ {e}")),
+                                            )
+                                        })
+                                        .into_any_element()
+                                });
+                                render_arc_studio_top_chrome(
+                                    self.rail_open,
+                                    &self.app_icon,
+                                    collapsed_ctx,
+                                    arc,
+                                    window,
+                                    cx,
+                                    cx.listener(|this, _, _, cx| this.toggle_rail(cx)),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_command_palette(
+                                            PaletteMode::Commands,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .mr(px(ARC_FRAME_INSET))
+                                    .mb(px(ARC_FRAME_INSET))
+                                    .when(!self.rail_open, |f| f.ml(px(ARC_FRAME_INSET)))
+                                    .rounded(px(ARC_CANVAS_RADIUS))
+                                    .bg(arc.canvas_bg)
+                                    .border_1()
+                                    .border_color(arc.canvas_border)
+                                    .shadow_sm()
+                                    .overflow_hidden()
+                                    .child({
+                                        let main_surface = self
+                                            .render_main_surface(
+                                                active_tab.as_ref(),
+                                                arc,
+                                                palette,
+                                                window,
+                                                cx,
+                                            )
+                                            .into_any_element();
+                                        let center: AnyElement = if self.templates_pane_open {
+                                            let width =
+                                                self.templates_pane_width.clamp(240.0, 480.0);
+                                            let weak = cx.entity().downgrade();
+                                            let drawer = self
+                                                .render_templates_drawer(arc, palette, cx)
+                                                .into_any_element();
+                                            h_resizable("templates-workspace-split")
+                                                .on_resize(move |state, _, cx| {
+                                                    if let Some(&w) = state.read(cx).sizes().first()
+                                                    {
+                                                        let next = f32::from(w).clamp(240.0, 480.0);
+                                                        let _ = weak.update(cx, |this, _| {
+                                                            this.templates_pane_width = next;
+                                                            let _ = this.db.set_app_state(
+                                                                "templates_pane_width",
+                                                                &json!(next),
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .child(
+                                                    resizable_panel()
+                                                        .fixed()
+                                                        .size(px(width))
+                                                        .size_range(px(240.0)..px(480.0))
+                                                        .child(drawer),
+                                                )
+                                                .child(
+                                                    resizable_panel()
+                                                        .size_range(px(360.0)..Pixels::MAX)
+                                                        .child(main_surface),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            main_surface
+                                        };
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .child(center)
+                                    })
+                                    .child(self.render_status_bar(
+                                        active_space.as_ref(),
+                                        arc,
+                                        palette,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .when(self.workspace_dropdown_open, |el| {
+                        el.child(self.render_workspace_flyout(arc, palette, cx))
+                    })
+                    .when(self.env_dropdown_open, |el| {
+                        el.child(self.render_env_flyout(arc, palette, cx))
+                    })
+                },
+            )
             // Root-hoisted overlays & modals
             .when_some(palette_items, |el, items| {
                 let sel = self.palette_selected.min(items.len().saturating_sub(1));
@@ -5315,6 +6787,7 @@ fn build_query_row_editors(
 fn build_request_editors(
     spec: &RequestSpec,
     param_values: &ParamValues,
+    revealed_secret_params: &HashSet<String>,
     var_completion_snapshot: Arc<RwLock<VariableCompletionSnapshot>>,
     window: &mut Window,
     cx: &mut Context<KangPosView>,
@@ -5337,6 +6810,15 @@ fn build_request_editors(
             match ev {
                 InputEvent::Change => {
                     let raw = entity.read(cx).value().to_string();
+                    if looks_like_curl(&raw)
+                        && let Ok(parsed) = parse_curl(&raw)
+                    {
+                        this.active_request = parsed;
+                        this.sync_editors_to_active_tab(window, cx);
+                        this.persist_active_tab();
+                        this.set_notice("Imported cURL command", cx);
+                        return;
+                    }
                     this.sync_query_from_url_input(&raw, window, cx);
                     this.refresh_var_autocomplete(entity, window, cx);
                 }
@@ -5539,27 +7021,47 @@ fn build_request_editors(
 
     // Inputs form values
     let mut param_value_inputs = HashMap::new();
+    let mut param_textarea_inputs = HashMap::new();
     for p in &spec.params {
         let pname = p.name.clone();
+        let eff_type = p.effective_type();
         let current = param_values
             .get(&p.name)
             .cloned()
             .unwrap_or_else(|| p.default.clone());
-        let placeholder = if p.default.is_empty() {
-            p.description
-                .clone()
-                .unwrap_or_else(|| format!("Enter {}", p.name))
-        } else {
-            format!("Default: {}", p.default)
-        };
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(placeholder)
-                .default_value(current)
-        });
-        let pname_sub = pname.clone();
-        subs.push(
-            cx.subscribe(&input, move |this, entity, ev: &InputEvent, cx| {
+        let placeholder = p
+            .placeholder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if eff_type == InputType::Date {
+                    "YYYY-MM-DD".to_string()
+                } else if !p.default.is_empty() {
+                    format!("Default: {}", p.default)
+                } else if let Some(desc) = p
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    desc.to_string()
+                } else {
+                    format!("Enter {}", p.display_label())
+                }
+            });
+
+        if eff_type == InputType::Multiline {
+            let ta = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 6)
+                    .soft_wrap(true)
+                    .placeholder(placeholder)
+                    .default_value(current)
+            });
+            let pname_sub = pname.clone();
+            subs.push(cx.subscribe(&ta, move |this, entity, ev: &InputEvent, cx| {
                 if !this.suppress_sync && matches!(ev, InputEvent::Change) {
                     this.active_param_values
                         .insert(pname_sub.clone(), entity.read(cx).value().to_string());
@@ -5567,9 +7069,31 @@ fn build_request_editors(
                     this.persist_active_tab();
                     cx.notify();
                 }
-            }),
-        );
-        param_value_inputs.insert(pname, input);
+            }));
+            param_textarea_inputs.insert(pname, ta);
+        } else {
+            let is_masked =
+                eff_type == InputType::Secret && !revealed_secret_params.contains(&pname);
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(is_masked)
+                    .placeholder(placeholder)
+                    .default_value(current)
+            });
+            let pname_sub = pname.clone();
+            subs.push(
+                cx.subscribe(&input, move |this, entity, ev: &InputEvent, cx| {
+                    if !this.suppress_sync && matches!(ev, InputEvent::Change) {
+                        this.active_param_values
+                            .insert(pname_sub.clone(), entity.read(cx).value().to_string());
+                        this.sync_var_completion_snapshot();
+                        this.persist_active_tab();
+                        cx.notify();
+                    }
+                }),
+            );
+            param_value_inputs.insert(pname, input);
+        }
     }
 
     // Param definitions editor
@@ -5580,10 +7104,25 @@ fn build_request_editors(
                 .placeholder("paramName")
                 .default_value(p.name.clone())
         });
+        let label = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Friendly label")
+                .default_value(p.label.clone().unwrap_or_default())
+        });
         let default = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Default value")
                 .default_value(p.default.clone())
+        });
+        let placeholder = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Hint text inside empty input")
+                .default_value(p.placeholder.clone().unwrap_or_default())
+        });
+        let description = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Helper description shown under the label")
+                .default_value(p.description.clone().unwrap_or_default())
         });
         let options = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5609,6 +7148,19 @@ fn build_request_editors(
             }),
         );
         subs.push(
+            cx.subscribe(&label, move |this, entity, ev: &InputEvent, cx| {
+                if !this.suppress_sync
+                    && matches!(ev, InputEvent::Change)
+                    && let Some(param) = this.active_request.params.get_mut(idx)
+                {
+                    let trimmed = entity.read(cx).value().trim().to_string();
+                    param.label = (!trimmed.is_empty()).then_some(trimmed);
+                    this.persist_active_tab();
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
             cx.subscribe(&default, move |this, entity, ev: &InputEvent, cx| {
                 if !this.suppress_sync
                     && matches!(ev, InputEvent::Change)
@@ -5616,6 +7168,32 @@ fn build_request_editors(
                 {
                     param.default = entity.read(cx).value().to_string();
                     this.sync_var_completion_snapshot();
+                    this.persist_active_tab();
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&placeholder, move |this, entity, ev: &InputEvent, cx| {
+                if !this.suppress_sync
+                    && matches!(ev, InputEvent::Change)
+                    && let Some(param) = this.active_request.params.get_mut(idx)
+                {
+                    let trimmed = entity.read(cx).value().trim().to_string();
+                    param.placeholder = (!trimmed.is_empty()).then_some(trimmed);
+                    this.persist_active_tab();
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe(&description, move |this, entity, ev: &InputEvent, cx| {
+                if !this.suppress_sync
+                    && matches!(ev, InputEvent::Change)
+                    && let Some(param) = this.active_request.params.get_mut(idx)
+                {
+                    let trimmed = entity.read(cx).value().trim().to_string();
+                    param.description = (!trimmed.is_empty()).then_some(trimmed);
                     this.persist_active_tab();
                     cx.notify();
                 }
@@ -5635,7 +7213,10 @@ fn build_request_editors(
         );
         param_def_inputs.push(ParamDefInputs {
             name,
+            label,
             default,
+            placeholder,
+            description,
             options,
         });
     }
@@ -5818,6 +7399,7 @@ fn build_request_editors(
             header_inputs,
             body_field_inputs,
             param_value_inputs,
+            param_textarea_inputs,
             param_def_inputs,
             auth_bearer_input,
             auth_basic_user_input,

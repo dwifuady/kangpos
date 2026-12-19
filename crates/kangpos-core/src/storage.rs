@@ -33,6 +33,9 @@ pub type StorageResult<T> = Result<T, StorageError>;
 /// Stored responses keep at most this many body bytes.
 const MAX_STORED_BODY: usize = 2 * 1024 * 1024;
 
+/// Maximum number of history entries retained per space.
+const MAX_HISTORY_PER_SPACE: i64 = 500;
+
 pub fn get_default_db_path() -> StorageResult<PathBuf> {
     let dirs = directories::ProjectDirs::from("com", "kangpos", "KangPos")
         .ok_or(StorageError::AppDataDir)?;
@@ -154,6 +157,54 @@ pub struct UpdateTemplateInput {
     pub folder: Option<String>,
     pub request: Option<Value>,
     pub is_pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryStatusFilter {
+    #[default]
+    All,
+    Success2xx,
+    ClientServerError,
+    NetworkError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub space_id: String,
+    pub tab_id: Option<String>,
+    pub template_id: Option<String>,
+    pub template_name: Option<String>,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub status_text: String,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub error: Option<String>,
+    pub request: Value,
+    pub param_values: Value,
+    pub response: Option<Value>,
+    pub sent_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateHistoryInput {
+    pub space_id: String,
+    pub tab_id: Option<String>,
+    pub template_id: Option<String>,
+    pub template_name: Option<String>,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub status_text: String,
+    pub duration_ms: u64,
+    pub size_bytes: u64,
+    pub error: Option<String>,
+    pub request: Value,
+    pub param_values: Value,
+    pub response: Option<Value>,
+    pub sent_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,6 +361,12 @@ impl DatabaseManager {
         &self.db_path
     }
 
+    pub fn data_version(&self) -> StorageResult<i64> {
+        let conn = self.connection.lock();
+        let ver: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok(ver)
+    }
+
     fn from_connection(connection: Connection, db_path: PathBuf) -> StorageResult<Self> {
         connection.execute_batch(
             r#"
@@ -396,10 +453,30 @@ impl DatabaseManager {
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS request_history (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL,
+                tab_id TEXT,
+                template_id TEXT,
+                template_name TEXT,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                status INTEGER,
+                status_text TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                request TEXT NOT NULL,
+                param_values TEXT NOT NULL DEFAULT '{}',
+                response TEXT,
+                sent_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_environments_space ON environments(space_id);
             CREATE INDEX IF NOT EXISTS idx_templates_space ON templates(space_id);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_template_folders_path ON template_folders(space_id, path);
             CREATE INDEX IF NOT EXISTS idx_tabs_space ON tabs(space_id);
+            CREATE INDEX IF NOT EXISTS idx_request_history_space_sent ON request_history(space_id, sent_at DESC);
         "#,
         )?;
         add_column_if_missing(&conn, "spaces", "sync_dir", "TEXT")?;
@@ -986,6 +1063,42 @@ impl DatabaseManager {
         Ok(moved)
     }
 
+    pub fn reorder_templates(
+        &self,
+        space_id: &str,
+        items: &[TemplateOrderInput],
+    ) -> StorageResult<()> {
+        let mut conn = self.connection.lock();
+        let tx = conn.transaction()?;
+        for item in items {
+            let folder = normalize_folder_path(&item.folder);
+            ensure_folder_row(&tx, space_id, &folder)?;
+            tx.execute(
+                "UPDATE templates SET folder = ?1, sort_order = ?2, updated_at = datetime('now') WHERE id = ?3 AND space_id = ?4",
+                params![folder, item.sort_order, item.id, space_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reorder_template_folders(
+        &self,
+        space_id: &str,
+        ordered_ids: &[String],
+    ) -> StorageResult<()> {
+        let mut conn = self.connection.lock();
+        let tx = conn.transaction()?;
+        for (i, id) in ordered_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE template_folders SET sort_order = ?1, updated_at = datetime('now') WHERE id = ?2 AND space_id = ?3",
+                params![i as i64, id, space_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn reorder_tabs(&self, space_id: &str, ids: &[String]) -> StorageResult<()> {
         let mut conn = self.connection.lock();
         let tx = conn.transaction()?;
@@ -1124,6 +1237,165 @@ impl DatabaseManager {
         Ok(())
     }
 
+    // ---- Request history ----
+
+    fn row_to_history(row: &Row) -> rusqlite::Result<HistoryEntry> {
+        let status: Option<i64> = row.get("status")?;
+        let duration_ms: i64 = row.get("duration_ms")?;
+        let size_bytes: i64 = row.get("size_bytes")?;
+        let response_raw: Option<String> = row.get("response")?;
+        Ok(HistoryEntry {
+            id: row.get("id")?,
+            space_id: row.get("space_id")?,
+            tab_id: row.get("tab_id")?,
+            template_id: row.get("template_id")?,
+            template_name: row.get("template_name")?,
+            method: row.get("method")?,
+            url: row.get("url")?,
+            status: status.map(|s| s.clamp(0, u16::MAX as i64) as u16),
+            status_text: row.get("status_text")?,
+            duration_ms: duration_ms.max(0) as u64,
+            size_bytes: size_bytes.max(0) as u64,
+            error: row.get("error")?,
+            request: parse_json(row.get("request")?),
+            param_values: parse_json(row.get("param_values")?),
+            response: response_raw.map(parse_json),
+            sent_at: row.get("sent_at")?,
+        })
+    }
+
+    pub fn record_history_entry(&self, input: CreateHistoryInput) -> StorageResult<HistoryEntry> {
+        let id = new_id();
+        let response_text = input
+            .response
+            .map(|r| serde_json::to_string(&trim_response(r)))
+            .transpose()?;
+        {
+            let mut conn = self.connection.lock();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO request_history (
+                    id, space_id, tab_id, template_id, template_name,
+                    method, url, status, status_text, duration_ms, size_bytes,
+                    error, request, param_values, response, sent_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    id,
+                    input.space_id,
+                    input.tab_id,
+                    input.template_id,
+                    input.template_name,
+                    input.method,
+                    input.url,
+                    input.status.map(|s| s as i64),
+                    input.status_text,
+                    input.duration_ms as i64,
+                    input.size_bytes as i64,
+                    input.error,
+                    serde_json::to_string(&input.request)?,
+                    serde_json::to_string(&input.param_values)?,
+                    response_text,
+                    input.sent_at,
+                ],
+            )?;
+            // Cap each space to the most recent MAX_HISTORY_PER_SPACE entries.
+            tx.execute(
+                "DELETE FROM request_history
+                 WHERE space_id = ?1
+                   AND id NOT IN (
+                       SELECT id FROM request_history
+                       WHERE space_id = ?1
+                       ORDER BY sent_at DESC, rowid DESC
+                       LIMIT ?2
+                   )",
+                params![input.space_id, MAX_HISTORY_PER_SPACE],
+            )?;
+            tx.commit()?;
+        }
+        let conn = self.connection.lock();
+        conn.query_row(
+            "SELECT * FROM request_history WHERE id = ?1",
+            [id],
+            Self::row_to_history,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn list_history(
+        &self,
+        space_id: Option<&str>,
+        query: &str,
+        filter: HistoryStatusFilter,
+        limit: usize,
+    ) -> StorageResult<Vec<HistoryEntry>> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bound: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+
+        if let Some(sid) = space_id {
+            clauses.push(format!("space_id = ?{}", bound.len() + 1));
+            bound.push(Box::new(sid.to_string()));
+        }
+
+        let trimmed_q = query.trim();
+        if !trimmed_q.is_empty() {
+            let pattern = format!("%{}%", trimmed_q.to_ascii_lowercase());
+            let idx = bound.len() + 1;
+            clauses.push(format!(
+                "(LOWER(url) LIKE ?{idx} OR LOWER(method) LIKE ?{idx} OR LOWER(COALESCE(template_name, '')) LIKE ?{idx} OR LOWER(COALESCE(error, '')) LIKE ?{idx})"
+            ));
+            bound.push(Box::new(pattern));
+        }
+
+        match filter {
+            HistoryStatusFilter::All => {}
+            HistoryStatusFilter::Success2xx => {
+                clauses.push("status >= 200 AND status < 300".to_string());
+            }
+            HistoryStatusFilter::ClientServerError => {
+                clauses.push("status >= 400".to_string());
+            }
+            HistoryStatusFilter::NetworkError => {
+                clauses.push("status IS NULL AND error IS NOT NULL".to_string());
+            }
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        bound.push(Box::new(limit.max(1) as i64));
+        let limit_param = bound.len();
+        let sql = format!(
+            "SELECT * FROM request_history {where_sql} ORDER BY sent_at DESC, rowid DESC LIMIT ?{limit_param}"
+        );
+
+        let conn = self.connection.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> = bound.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt.query_map(refs.as_slice(), Self::row_to_history)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_history_entry(&self, id: &str) -> StorageResult<()> {
+        let conn = self.connection.lock();
+        conn.execute("DELETE FROM request_history WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn clear_history(&self, space_id: Option<&str>) -> StorageResult<()> {
+        let conn = self.connection.lock();
+        match space_id {
+            Some(sid) => {
+                conn.execute("DELETE FROM request_history WHERE space_id = ?1", [sid])?;
+            }
+            None => {
+                conn.execute("DELETE FROM request_history", [])?;
+            }
+        }
+        Ok(())
+    }
+
     // ---- App state ----
 
     pub fn get_app_state(&self) -> StorageResult<serde_json::Map<String, Value>> {
@@ -1214,5 +1486,256 @@ mod tests {
         let tabs = db.list_tabs(&space.id).unwrap();
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].id, tab.id);
+    }
+
+    #[test]
+    fn request_history_crud_filtering_and_space_cap() {
+        let db = DatabaseManager::in_memory().unwrap();
+        let space_a = db.create_space("Alpha", Some("#6366F1")).unwrap();
+        let space_b = db.create_space("Beta", Some("#10B981")).unwrap();
+
+        let mk = |space_id: &str,
+                  method: &str,
+                  url: &str,
+                  status: Option<u16>,
+                  error: Option<&str>,
+                  sent_at: &str| {
+            CreateHistoryInput {
+                space_id: space_id.to_string(),
+                tab_id: None,
+                template_id: None,
+                template_name: Some("Users".into()),
+                method: method.to_string(),
+                url: url.to_string(),
+                status,
+                status_text: status.map(|s| format!("S{s}")).unwrap_or_default(),
+                duration_ms: 45,
+                size_bytes: 120,
+                error: error.map(str::to_string),
+                request: json!({"method": method, "url": url}),
+                param_values: json!({}),
+                response: status.map(|s| json!({"response": {"status": s, "body": "{}"}})),
+                sent_at: sent_at.to_string(),
+            }
+        };
+
+        let e1 = db
+            .record_history_entry(mk(
+                &space_a.id,
+                "GET",
+                "https://api.test/users",
+                Some(200),
+                None,
+                "2026-12-19T08:00:00Z",
+            ))
+            .unwrap();
+        let e2 = db
+            .record_history_entry(mk(
+                &space_a.id,
+                "POST",
+                "https://api.test/orders",
+                Some(500),
+                None,
+                "2026-12-19T08:01:00Z",
+            ))
+            .unwrap();
+        let e3 = db
+            .record_history_entry(mk(
+                &space_b.id,
+                "GET",
+                "https://api.test/health",
+                None,
+                Some("Connection refused"),
+                "2026-12-19T08:02:00Z",
+            ))
+            .unwrap();
+
+        // List scoped to space A
+        let a_all = db
+            .list_history(Some(&space_a.id), "", HistoryStatusFilter::All, 50)
+            .unwrap();
+        assert_eq!(a_all.len(), 2);
+        assert_eq!(a_all[0].id, e2.id);
+        assert_eq!(a_all[1].id, e1.id);
+
+        // Status filters
+        let a_2xx = db
+            .list_history(Some(&space_a.id), "", HistoryStatusFilter::Success2xx, 50)
+            .unwrap();
+        assert_eq!(a_2xx.len(), 1);
+        assert_eq!(a_2xx[0].id, e1.id);
+
+        let a_err = db
+            .list_history(
+                Some(&space_a.id),
+                "",
+                HistoryStatusFilter::ClientServerError,
+                50,
+            )
+            .unwrap();
+        assert_eq!(a_err.len(), 1);
+        assert_eq!(a_err[0].id, e2.id);
+
+        let all_net = db
+            .list_history(None, "", HistoryStatusFilter::NetworkError, 50)
+            .unwrap();
+        assert_eq!(all_net.len(), 1);
+        assert_eq!(all_net[0].id, e3.id);
+
+        // Search filter
+        let searched = db
+            .list_history(None, "orders", HistoryStatusFilter::All, 50)
+            .unwrap();
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, e2.id);
+
+        // Delete single entry
+        db.delete_history_entry(&e1.id).unwrap();
+        assert_eq!(
+            db.list_history(Some(&space_a.id), "", HistoryStatusFilter::All, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Clear single space does not affect other space
+        db.clear_history(Some(&space_a.id)).unwrap();
+        assert!(
+            db.list_history(Some(&space_a.id), "", HistoryStatusFilter::All, 50)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.list_history(Some(&space_b.id), "", HistoryStatusFilter::All, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Cap per space at 500 entries
+        for i in 0..510 {
+            db.record_history_entry(mk(
+                &space_a.id,
+                "GET",
+                &format!("https://api.test/item/{i}"),
+                Some(200),
+                None,
+                &format!("2026-12-19T09:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+            ))
+            .unwrap();
+        }
+        let capped = db
+            .list_history(Some(&space_a.id), "", HistoryStatusFilter::All, 600)
+            .unwrap();
+        assert_eq!(capped.len(), 500);
+        assert_eq!(capped[0].url, "https://api.test/item/509");
+        assert_eq!(capped[499].url, "https://api.test/item/10");
+    }
+
+    #[test]
+    fn reorders_templates_across_folders_and_reorders_folders() {
+        let db = DatabaseManager::in_memory().unwrap();
+        let space = db.create_space("Main", Some("#6366F1")).unwrap();
+        let f_alpha = db.create_template_folder(&space.id, "Alpha").unwrap();
+        let f_beta = db.create_template_folder(&space.id, "Beta").unwrap();
+
+        let created = db
+            .create_templates(vec![
+                CreateTemplateInput {
+                    space_id: space.id.clone(),
+                    name: "One".into(),
+                    folder: "Alpha".into(),
+                    request: json!({"method": "GET", "url": "https://example.com/1"}),
+                    is_pinned: false,
+                },
+                CreateTemplateInput {
+                    space_id: space.id.clone(),
+                    name: "Two".into(),
+                    folder: "Alpha".into(),
+                    request: json!({"method": "GET", "url": "https://example.com/2"}),
+                    is_pinned: false,
+                },
+            ])
+            .unwrap();
+        let t1 = &created[0];
+        let t2 = &created[1];
+
+        // Move t1 to Beta (sort 0) and keep t2 in Alpha (sort 5).
+        db.reorder_templates(
+            &space.id,
+            &[
+                TemplateOrderInput {
+                    id: t1.id.clone(),
+                    folder: "Beta".into(),
+                    sort_order: 0,
+                },
+                TemplateOrderInput {
+                    id: t2.id.clone(),
+                    folder: "Alpha".into(),
+                    sort_order: 5,
+                },
+            ],
+        )
+        .unwrap();
+
+        let got_t1 = db.get_template(&t1.id).unwrap();
+        let got_t2 = db.get_template(&t2.id).unwrap();
+        assert_eq!(got_t1.folder, "Beta");
+        assert_eq!(got_t1.sort_order, 0);
+        assert_eq!(got_t2.folder, "Alpha");
+        assert_eq!(got_t2.sort_order, 5);
+
+        // Move t1 to root with normalization.
+        db.reorder_templates(
+            &space.id,
+            &[TemplateOrderInput {
+                id: t1.id.clone(),
+                folder: "   /  ".into(),
+                sort_order: 1,
+            }],
+        )
+        .unwrap();
+        assert_eq!(db.get_template(&t1.id).unwrap().folder, "");
+
+        // Reorder folders so Beta comes before Alpha.
+        db.reorder_template_folders(&space.id, &[f_beta.id.clone(), f_alpha.id.clone()])
+            .unwrap();
+        let folders = db.list_template_folders(&space.id).unwrap();
+        assert_eq!(folders[0].id, f_beta.id);
+        assert_eq!(folders[0].sort_order, 0);
+        assert_eq!(folders[1].id, f_alpha.id);
+        assert_eq!(folders[1].sort_order, 1);
+    }
+
+    #[test]
+    fn data_version_increments_on_external_connection_write() {
+        let dir = std::env::temp_dir().join(format!("kangpos-dv-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+
+        let db_a = DatabaseManager::new(db_path.clone()).unwrap();
+        let db_b = DatabaseManager::new(db_path).unwrap();
+
+        let space = db_b.create_space("External", None).unwrap();
+        let v_before = db_a.data_version().unwrap();
+
+        db_b.create_templates(vec![CreateTemplateInput {
+            space_id: space.id,
+            name: "Created by B".into(),
+            folder: String::new(),
+            request: json!({"method": "GET", "url": "https://example.com"}),
+            is_pinned: false,
+        }])
+        .unwrap();
+
+        let v_after = db_a.data_version().unwrap();
+        assert_ne!(
+            v_before, v_after,
+            "data_version on connection A should change after connection B writes"
+        );
+
+        drop(db_a);
+        drop(db_b);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

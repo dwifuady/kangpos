@@ -23,6 +23,7 @@ Read `docs/DESIGN.md` first. The rules that matter most:
 - `crates/kangpos-core/src/importers/` — Postman collection/environment and OpenAPI 3 / Swagger 2
   (JSON/YAML) importers. Unsupported items are reported in `warnings`, never silently dropped.
 - `crates/kangpos-core/src/sync.rs` — optional YAML folder sync + `notify` watcher.
+- `crates/kangpos-mcp/` — standalone stdio MCP JSON-RPC 2.0 server binary (`kangpos-mcp`) with zero GPUI dependencies, read-only mode, secret masking/redaction, YAML sync, and request execution.
 - `crates/kangpos-ui/src/` — GPUI app (`gpui-kit 0.10.0`):
   - `theme.rs` — `ArcSpaceTheme`, `StudioPalette`, syntax highlight themes, HTTP method colors.
   - `window_title_bar.rs` — Win32 hit-tested Arc top chrome & window controls.

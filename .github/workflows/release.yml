@@ -69,6 +69,9 @@ jobs:
           if (-not (Test-Path (Join-Path $releaseDir "kangpos.exe"))) {
             throw "Missing release binary: $releaseDir\kangpos.exe"
           }
+          if (-not (Test-Path (Join-Path $releaseDir "kangpos-mcp.exe"))) {
+            throw "Missing release binary: $releaseDir\kangpos-mcp.exe"
+          }
 
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
@@ -76,6 +79,7 @@ jobs:
           $stagingDir = Join-Path $distDir "staging"
           New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
           Copy-Item (Join-Path $releaseDir "kangpos.exe") $stagingDir
+          Copy-Item (Join-Path $releaseDir "kangpos-mcp.exe") $stagingDir
           Copy-Item "LICENSE" $stagingDir
 
           $zipPath = Join-Path $distDir "KangPos-v$version-windows-x64-portable.zip"

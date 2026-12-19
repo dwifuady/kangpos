@@ -187,6 +187,38 @@ fn enum_options(doc: &Value, param: &Value, warnings: &mut WarningList) -> Optio
     (!out.is_empty()).then_some(out)
 }
 
+fn infer_param_input_type(
+    doc: &Value,
+    param: &Value,
+    options: Option<&[String]>,
+    warnings: &mut WarningList,
+) -> Option<InputType> {
+    if let Some(opts) = options {
+        return if opts.len() <= 4 && opts.iter().all(|o| o.chars().count() <= 18) {
+            Some(InputType::Radio)
+        } else {
+            Some(InputType::Select)
+        };
+    }
+    let schema = param
+        .get("schema")
+        .map(|s| deref_root(doc, s, warnings))
+        .unwrap_or(param);
+    let ty = match schema.get("type") {
+        Some(Value::String(t)) => Some(t.as_str()),
+        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find(|t| *t != "null"),
+        _ => None,
+    };
+    let format = schema.get("format").and_then(Value::as_str);
+    match (ty, format) {
+        (Some("boolean"), _) => Some(InputType::Boolean),
+        (Some("integer") | Some("number"), _) => Some(InputType::Number),
+        (Some("string"), Some("date")) => Some(InputType::Date),
+        (Some("string"), Some("password")) => Some(InputType::Secret),
+        _ => None,
+    }
+}
+
 fn example_string(doc: &Value, param: &Value, warnings: &mut WarningList) -> String {
     let from_examples = param
         .get("examples")
@@ -376,17 +408,20 @@ fn json_body(doc: &Value, schema: &Value, request: &mut RequestSpec, warnings: &
             let has_ex = prop.get("example").is_some() || prop.get("default").is_some();
             let current = obj.get(field).map(value_to_string).unwrap_or_default();
             let opts = enum_options(doc, prop, warnings);
+            let input_type = infer_param_input_type(doc, prop, opts.as_deref(), warnings);
             add_param(
                 &mut request.params,
                 TemplateParam {
                     name: field.to_string(),
+                    label: None,
                     default: if has_ex { current } else { String::new() },
                     required: true,
                     description: prop
                         .get("description")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    input_type: opts.as_ref().map(|_| InputType::Select),
+                    placeholder: None,
+                    input_type,
                     options: opts,
                 },
             );
@@ -683,6 +718,7 @@ pub fn import_openapi(doc: &Value) -> ImportResult {
                         .map(str::to_string);
                     let example = example_string(doc, p, &mut warnings);
                     let opts = enum_options(doc, p, &mut warnings);
+                    let input_type = infer_param_input_type(doc, p, opts.as_deref(), &mut warnings);
 
                     match loc {
                         "path" => {
@@ -691,10 +727,12 @@ pub fn import_openapi(doc: &Value) -> ImportResult {
                                 &mut request.params,
                                 TemplateParam {
                                     name,
+                                    label: None,
                                     default: def,
                                     required: true,
                                     description: desc,
-                                    input_type: opts.as_ref().map(|_| InputType::Select),
+                                    placeholder: None,
+                                    input_type,
                                     options: opts,
                                 },
                             );
@@ -725,10 +763,12 @@ pub fn import_openapi(doc: &Value) -> ImportResult {
                                     &mut request.params,
                                     TemplateParam {
                                         name,
+                                        label: None,
                                         default: def,
                                         required: true,
                                         description: desc,
-                                        input_type: opts.as_ref().map(|_| InputType::Select),
+                                        placeholder: None,
+                                        input_type,
                                         options: opts,
                                     },
                                 );
@@ -813,5 +853,53 @@ pub fn import_openapi(doc: &Value) -> ImportResult {
             variables,
         }],
         warnings: warnings.into_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn infers_typed_input_controls_from_openapi_params() {
+        let doc = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "Typed API" },
+            "servers": [{ "url": "https://api.example.com" }],
+            "paths": {
+                "/items/{mode}/{region}": {
+                    "get": {
+                        "summary": "List items",
+                        "parameters": [
+                            { "name": "mode", "in": "path", "required": true, "schema": { "type": "string", "enum": ["fast", "safe"] } },
+                            { "name": "region", "in": "path", "required": true, "schema": { "type": "string", "enum": ["us-east-1", "us-west-2", "eu-central-1", "ap-southeast-1", "sa-east-1"] } },
+                            { "name": "active", "in": "query", "required": true, "schema": { "type": "boolean" } },
+                            { "name": "limit", "in": "query", "required": true, "schema": { "type": "integer" } },
+                            { "name": "since", "in": "query", "required": true, "schema": { "type": "string", "format": "date" } },
+                            { "name": "pin", "in": "query", "required": true, "schema": { "type": "string", "format": "password" } },
+                            { "name": "note", "in": "query", "required": true, "schema": { "type": "string" } }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let result = import_openapi(&doc);
+        assert_eq!(result.templates.len(), 1);
+        let params = &result.templates[0].request.params;
+        let type_of = |name: &str| {
+            params
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| p.input_type)
+        };
+        assert_eq!(type_of("mode"), Some(InputType::Radio));
+        assert_eq!(type_of("region"), Some(InputType::Select));
+        assert_eq!(type_of("active"), Some(InputType::Boolean));
+        assert_eq!(type_of("limit"), Some(InputType::Number));
+        assert_eq!(type_of("since"), Some(InputType::Date));
+        assert_eq!(type_of("pin"), Some(InputType::Secret));
+        assert_eq!(type_of("note"), None);
     }
 }

@@ -54,6 +54,7 @@ pub enum PaletteAction {
     UpdateTemplate,
     SaveAsTemplate,
     CopyAsCurl,
+    ImportCurlFromClipboard,
     ToggleRail,
     ToggleTemplatesPane,
     ToggleResponsePane,
@@ -61,6 +62,7 @@ pub enum PaletteAction {
     ImportFile,
     CreateSpace,
     EditSpace,
+    OpenHistory,
     OpenSettings,
     CheckForUpdates,
     SetTheme(ThemePreference),
@@ -325,6 +327,32 @@ pub fn build_palette_items(
         }
 
         all.extend([
+            PaletteItem {
+                id: "cmd-import-curl".into(),
+                section: PaletteSection::Commands,
+                title: "Import cURL from Clipboard".into(),
+                subtitle: Some("Parse a copied cURL command into a request".into()),
+                method: None,
+                badge: None,
+                shortcut: None,
+                icon: IconName::ClipboardPaste,
+                icon_tint: None,
+                keywords: "import paste curl clipboard bash cmd".into(),
+                action: PaletteAction::ImportCurlFromClipboard,
+            },
+            PaletteItem {
+                id: "cmd-history".into(),
+                section: PaletteSection::Commands,
+                title: "Open Request History".into(),
+                subtitle: Some("Browse, filter, and reopen past requests".into()),
+                method: None,
+                badge: None,
+                shortcut: Some("Ctrl+H"),
+                icon: IconName::Clock,
+                icon_tint: None,
+                keywords: "history log recent requests past runs".into(),
+                action: PaletteAction::OpenHistory,
+            },
             PaletteItem {
                 id: "cmd-manage-envs".into(),
                 section: PaletteSection::Commands,
