@@ -5245,7 +5245,7 @@ impl KangPosView {
                         })),
                 ),
         )
-        // Footer: Settings + History | Space Chips | Import
+        // Footer: Settings | Space Chips | History
         .child(
             h_flex()
                 .h(px(44.0))
@@ -5253,49 +5253,23 @@ impl KangPosView {
                 .items_center()
                 .justify_between()
                 .child(
-                    h_flex()
+                    div()
+                        .id("footer-settings-btn")
+                        .size(px(28.0))
                         .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .flex()
                         .items_center()
-                        .gap(px(2.0))
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(arc.tab_hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings_page(cx);
+                        }))
                         .child(
-                            div()
-                                .id("footer-settings-btn")
-                                .size(px(28.0))
-                                .flex_shrink_0()
-                                .rounded(px(8.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(arc.tab_hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_settings_page(cx);
-                                }))
-                                .child(
-                                    Icon::new(IconName::Settings)
-                                        .size(px(14.0))
-                                        .text_color(arc.chrome_text_muted),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("footer-history-btn")
-                                .size(px(28.0))
-                                .flex_shrink_0()
-                                .rounded(px(8.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(arc.tab_hover_bg))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_history_page(window, cx);
-                                }))
-                                .child(
-                                    Icon::new(IconName::Clock)
-                                        .size(px(14.0))
-                                        .text_color(arc.chrome_text_muted),
-                                ),
+                            Icon::new(IconName::Settings)
+                                .size(px(14.0))
+                                .text_color(arc.chrome_text_muted),
                         ),
                 )
                 .child(
@@ -5437,7 +5411,7 @@ impl KangPosView {
                 )
                 .child(
                     div()
-                        .id("footer-import-btn")
+                        .id("footer-history-btn")
                         .size(px(28.0))
                         .flex_shrink_0()
                         .rounded(px(8.0))
@@ -5447,10 +5421,10 @@ impl KangPosView {
                         .cursor_pointer()
                         .hover(|s| s.bg(arc.tab_hover_bg))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.trigger_import_dialog(window, cx);
+                            this.open_history_page(window, cx);
                         }))
                         .child(
-                            Icon::new(IconName::FolderOpen)
+                            Icon::new(IconName::Clock)
                                 .size(px(14.0))
                                 .text_color(arc.chrome_text_muted),
                         ),
@@ -6232,6 +6206,33 @@ impl KangPosView {
                             .text_xs()
                             .text_color(palette.text_primary)
                             .child("Space Settings & Sync…"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("ws-flyout-import")
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.subtle_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.workspace_dropdown_open = false;
+                        cx.notify();
+                        this.trigger_import_dialog(window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::FolderOpen)
+                            .size(px(12.5))
+                            .text_color(palette.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .child("Import Postman / OpenAPI…"),
                     ),
             )
             .child(
