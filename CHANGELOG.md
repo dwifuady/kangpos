@@ -1,0 +1,30 @@
+# Changelog
+
+All notable user-facing changes to KangPos are documented in this file.
+
+## [0.4.1] - 2026-12-20
+
+This release brings Postman-compatible request scripting, cURL paste import, response inspection tools, per-space request history, a standalone MCP server (`kangpos-mcp`), and shell parity with Larik SQL Studio.
+
+### Added
+- **Before & After Request Scripts** — Embedded pure-Rust `pm` JavaScript engine (`boa_engine`) supporting `pm.test()` assertions, `pm.environment.set()`, loop/recursion safeguards, and dedicated **Tests** and **Console** tabs in the response pane (#6).
+- **MCP Server (`kangpos-mcp`)** — Standalone stdio JSON-RPC 2.0 server exposing 20 tools for inspecting, authoring, organizing, importing, and executing requests from AI coding agents, complete with `--read-only` mode, secret redaction, live UI refresh, and one-click JSON config copy in **Settings → MCP Server** (#6).
+- **Response Power Tools** — Filter JSON responses with JSONPath expressions (`$.data[*].name`, wildcards, slices, recursive descent), search inside response bodies (`Ctrl+F`), view JSON data in a sortable **JSON → Table** view, and compare consecutive runs with **Response Diff** including status, timing, and size deltas (#6).
+- **Request History (`Ctrl+H`)** — Per-space searchable, status-filterable request log with a dedicated History page and one-click reopen/replay (#6).
+- **Paste cURL Import** — Paste `curl` commands directly into the URL bar or Command Palette (`Ctrl+K`) to populate a request automatically (#6).
+- **Space Swipe & Collapsed-Rail Hover-Peek** — Switch between Spaces with horizontal swipe gestures and peek at the collapsed left sidebar on hover, matching Larik SQL Studio (#7).
+
+### Changed
+- **Sidebar Footer & Workspace Menu** — Moved the **History** button to the right side of the sidebar footer (`Settings | Space Chips | History`) and moved **Import Postman / OpenAPI…** from the footer into the workspace dropdown menu between **Space Settings & Sync…** and **New Space…** (#8).
+
+### Packaging & Internals
+- **Bundled `kangpos-mcp.exe`** — Both the Windows Inno Setup installer and portable ZIP archive now ship `kangpos-mcp.exe` alongside `kangpos.exe` (#6).
+- **Shared `studio-shell` Migration** — Migrated the Arc-style GPUI shell, Win32 Mica title bar, theme/palette system, motion helpers, command palette shell, auto-updater, image/PDF previewers, and MCP stdio framing to `dwifuady/studio-shell` (`v0.1.0`), removing ~4.4k lines of duplicated code (#7).
+
+**Full Changelog**: https://github.com/dwifuady/kangpos/compare/v0.4.0...v0.4.1
+
+## [0.4.0] - 2026-12-19
+
+Rewrote KangPos as a pure Rust desktop application built with GPUI (`gpui-kit`) featuring the Arc-style Windows 11 Mica shell, typed inputs, nested template folders, SQLite compatibility with earlier versions, and auto-updates (#5).
+
+**Full Changelog**: https://github.com/dwifuady/kangpos/compare/v0.3.1...v0.4.0
