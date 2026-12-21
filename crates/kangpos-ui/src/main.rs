@@ -8,6 +8,7 @@ mod modals;
 mod pdf_viewer;
 mod request_pane;
 mod response_pane;
+mod script_completion;
 mod settings_page;
 mod studio;
 mod templates_pane;

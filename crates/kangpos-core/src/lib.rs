@@ -338,12 +338,58 @@ impl TemplateParam {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequestScripts {
     #[serde(default)]
     pub before: String,
     #[serde(default)]
     pub after: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub before_enabled: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub after_enabled: bool,
+}
+
+impl Default for RequestScripts {
+    fn default() -> Self {
+        Self {
+            before: String::new(),
+            after: String::new(),
+            before_enabled: true,
+            after_enabled: true,
+        }
+    }
+}
+
+impl RequestScripts {
+    pub fn has_before(&self) -> bool {
+        !self.before.trim().is_empty()
+    }
+
+    pub fn has_after(&self) -> bool {
+        !self.after.trim().is_empty()
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.has_before() || self.has_after()
+    }
+
+    pub fn should_run_before(&self) -> bool {
+        self.before_enabled && self.has_before()
+    }
+
+    pub fn should_run_after(&self) -> bool {
+        self.after_enabled && self.has_after()
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.should_run_before() || self.should_run_after()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -501,6 +501,7 @@ fn convert_request(
     request.scripts = RequestScripts {
         before: join(before),
         after: join(after),
+        ..Default::default()
     };
     let all_scripts = format!("{}\n{}", request.scripts.before, request.scripts.after);
     if all_scripts.contains("pm.cookies") {

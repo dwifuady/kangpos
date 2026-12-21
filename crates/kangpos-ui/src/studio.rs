@@ -33,7 +33,10 @@ use kangpos_core::response_tools::{
     JsonTable, ResponseDiff, byte_offset_to_position, diff_lines, evaluate_json_path,
     extract_json_table, find_text_matches, normalize_body_for_diff,
 };
-use kangpos_core::scripts::{ScriptExecutionReport, run_after_script, run_before_script};
+use kangpos_core::scripts::{
+    ScriptExecOptions, ScriptExecutionReport, run_after_script_with_options,
+    run_before_script_with_options,
+};
 use kangpos_core::storage::{
     CreateHistoryInput, CreateTabInput, CreateTemplateInput, DatabaseManager, Environment,
     HistoryEntry, HistoryStatusFilter, Space, Tab, Template, TemplateFolder, TemplateOrderInput,
@@ -81,6 +84,9 @@ use crate::request_pane::{
 };
 use crate::response_pane::{
     ResponseBodyViewMode, ResponseTab, ResponseToolsProps, render_response_pane,
+};
+use crate::script_completion::{
+    KangPosScriptCompletionProvider, ScriptCompletionSnapshot, ScriptPhase,
 };
 use crate::settings_page::{SettingsPageState, render_settings_page};
 use crate::templates_pane::{
@@ -221,6 +227,7 @@ pub struct KangPosView {
     _query_subs: Vec<Subscription>,
     suppress_sync: bool,
     var_completion_snapshot: Arc<RwLock<VariableCompletionSnapshot>>,
+    script_completion_snapshot: Arc<RwLock<ScriptCompletionSnapshot>>,
     var_autocomplete: Option<VarAutocompleteState>,
     template_just_updated_tab: Option<String>,
     template_updated_gen: u64,
@@ -498,6 +505,13 @@ impl KangPosView {
                 &active_param_values,
                 &initial_env_vars,
             )));
+        let script_completion_snapshot =
+            Arc::new(RwLock::new(ScriptCompletionSnapshot::from_active(
+                &active_request,
+                &active_param_values,
+                &initial_env_vars,
+                active_response.as_ref().and_then(|r| r.response.as_ref()),
+            )));
 
         let empty_revealed = HashSet::new();
         let (request_editors, editor_subs, query_subs) = build_request_editors(
@@ -505,6 +519,7 @@ impl KangPosView {
             &active_param_values,
             &empty_revealed,
             Arc::clone(&var_completion_snapshot),
+            Arc::clone(&script_completion_snapshot),
             window,
             cx,
         );
@@ -652,6 +667,7 @@ impl KangPosView {
             _query_subs: query_subs,
             suppress_sync: false,
             var_completion_snapshot,
+            script_completion_snapshot,
             var_autocomplete: None,
             template_just_updated_tab: None,
             template_updated_gen: 0,
@@ -850,6 +866,17 @@ impl KangPosView {
         if let Ok(mut guard) = self.var_completion_snapshot.write() {
             *guard = next;
         }
+        let next_script = ScriptCompletionSnapshot::from_active(
+            &self.active_request,
+            &self.active_param_values,
+            &env_vars,
+            self.active_response
+                .as_ref()
+                .and_then(|r| r.response.as_ref()),
+        );
+        if let Ok(mut guard) = self.script_completion_snapshot.write() {
+            *guard = next_script;
+        }
     }
 
     fn refresh_var_autocomplete(
@@ -1040,6 +1067,7 @@ impl KangPosView {
             &self.active_param_values,
             &self.revealed_secret_params,
             Arc::clone(&self.var_completion_snapshot),
+            Arc::clone(&self.script_completion_snapshot),
             window,
             cx,
         );
@@ -2681,6 +2709,29 @@ impl KangPosView {
         cx.notify();
     }
 
+    pub fn toggle_script_enabled(&mut self, tab: ScriptTab, cx: &mut Context<Self>) {
+        match tab {
+            ScriptTab::Before => {
+                self.active_request.scripts.before_enabled =
+                    !self.active_request.scripts.before_enabled;
+            }
+            ScriptTab::After => {
+                self.active_request.scripts.after_enabled =
+                    !self.active_request.scripts.after_enabled;
+            }
+        }
+        self.persist_active_tab();
+        cx.notify();
+    }
+
+    pub fn toggle_all_scripts_enabled(&mut self, cx: &mut Context<Self>) {
+        let enable = !self.active_request.scripts.any_enabled();
+        self.active_request.scripts.before_enabled = enable;
+        self.active_request.scripts.after_enabled = enable;
+        self.persist_active_tab();
+        cx.notify();
+    }
+
     pub fn toggle_inputs_collapsed(&mut self, cx: &mut Context<Self>) {
         self.open_param_dropdown = None;
         self.inputs_panel_mode = match self.inputs_panel_mode {
@@ -3127,9 +3178,10 @@ impl KangPosView {
         let spec_snapshot = self.active_request.clone();
         let params_snapshot = self.active_param_values.clone();
         let env_vars = self.active_env_vars();
+        let env_name = self.active_environment().map(|e| e.name.clone());
         let send_options = self.send_options;
-        let has_before = !spec_snapshot.scripts.before.trim().is_empty();
-        let has_after = !spec_snapshot.scripts.after.trim().is_empty();
+        let has_before = spec_snapshot.scripts.should_run_before();
+        let has_after = spec_snapshot.scripts.should_run_after();
 
         // Fast path warning when no before script modifies variables.
         if !has_before {
@@ -3174,18 +3226,34 @@ impl KangPosView {
                 let req_for_script = working_spec.clone();
                 let params_for_script = params_snapshot.clone();
                 let env_for_script = working_env.clone();
+                let script_opts = ScriptExecOptions {
+                    env_name: env_name.clone(),
+                    request_name: tpl_name.clone(),
+                    send_options,
+                    http_state: Some(Arc::clone(&http_state)),
+                    request_id: Some(request_id.clone()),
+                };
                 let (btx, brx) = tokio::sync::oneshot::channel();
                 tokio_rt.spawn_blocking(move || {
-                    let out = run_before_script(
+                    let out = run_before_script_with_options(
                         &script_text,
                         &req_for_script,
                         &req_for_script.params,
                         &params_for_script,
                         &env_for_script,
+                        &script_opts,
                     );
                     let _ = btx.send(out);
                 });
                 let before_out = brx.await;
+                let still_in_flight = weak
+                    .read_with(cx, |this, _| {
+                        this.in_flight_request_id.as_deref() == Some(request_id.as_str())
+                    })
+                    .unwrap_or(false);
+                if !still_in_flight {
+                    return;
+                }
                 if let Ok(before_out) = before_out {
                     let before_mutations = before_out.env_mutations.clone();
                     if !before_mutations.is_empty() {
@@ -3294,7 +3362,7 @@ impl KangPosView {
                 });
             }
 
-            let send_input = to_send_input(&built, request_id, send_options);
+            let send_input = to_send_input(&built, request_id.clone(), send_options);
             let method_sent = built.method.clone();
             let url_sent = built.url.clone();
 
@@ -3317,9 +3385,16 @@ impl KangPosView {
                         let params_for_after = params_snapshot.clone();
                         let env_for_after = working_env.clone();
                         let locals_for_after = local_vars.clone();
+                        let script_opts = ScriptExecOptions {
+                            env_name: env_name.clone(),
+                            request_name: tpl_name.clone(),
+                            send_options,
+                            http_state: Some(Arc::clone(&http_state)),
+                            request_id: Some(request_id.clone()),
+                        };
                         let (atx, arx) = tokio::sync::oneshot::channel();
                         tokio_rt.spawn_blocking(move || {
-                            let out = run_after_script(
+                            let out = run_after_script_with_options(
                                 &after_script,
                                 &req_for_after,
                                 &resp_for_after,
@@ -3327,6 +3402,7 @@ impl KangPosView {
                                 &params_for_after,
                                 &env_for_after,
                                 &locals_for_after,
+                                &script_opts,
                             );
                             let _ = atx.send(out);
                         });
@@ -3414,6 +3490,7 @@ impl KangPosView {
                         .as_ref()
                         .is_some_and(|r| r.failed_count() > 0);
                     this.active_response = Some(stored);
+                    this.sync_var_completion_snapshot();
                     this.response_pane_visible = true;
                     this.response_table_sort_col = None;
                     if this.response_tab == ResponseTab::Tests && !has_test_fail {
@@ -6954,6 +7031,7 @@ fn build_request_editors(
     param_values: &ParamValues,
     revealed_secret_params: &HashSet<String>,
     var_completion_snapshot: Arc<RwLock<VariableCompletionSnapshot>>,
+    script_completion_snapshot: Arc<RwLock<ScriptCompletionSnapshot>>,
     window: &mut Window,
     cx: &mut Context<KangPosView>,
 ) -> (RequestEditors, Vec<Subscription>, Vec<Subscription>) {
@@ -7028,10 +7106,15 @@ fn build_request_editors(
     );
 
     let script_before_editor = cx.new(|cx| {
-        EditorState::new(window, cx)
+        let mut ed = EditorState::new(window, cx)
             .language("javascript")
             .placeholder("// Before-request script (Postman-compatible pm API)")
-            .default_value(spec.scripts.before.clone())
+            .default_value(spec.scripts.before.clone());
+        ed.lsp_mut().completion_provider = Some(Rc::new(KangPosScriptCompletionProvider::new(
+            Arc::clone(&script_completion_snapshot),
+            ScriptPhase::Before,
+        )));
+        ed
     });
     subs.push(cx.subscribe(
         &script_before_editor,
@@ -7045,10 +7128,15 @@ fn build_request_editors(
     ));
 
     let script_after_editor = cx.new(|cx| {
-        EditorState::new(window, cx)
+        let mut ed = EditorState::new(window, cx)
             .language("javascript")
             .placeholder("// After-response test script (Postman-compatible pm API)")
-            .default_value(spec.scripts.after.clone())
+            .default_value(spec.scripts.after.clone());
+        ed.lsp_mut().completion_provider = Some(Rc::new(KangPosScriptCompletionProvider::new(
+            script_completion_snapshot,
+            ScriptPhase::After,
+        )));
+        ed
     });
     subs.push(
         cx.subscribe(&script_after_editor, |this, entity, ev: &InputEvent, cx| {

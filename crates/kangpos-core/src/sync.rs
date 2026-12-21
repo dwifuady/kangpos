@@ -84,7 +84,9 @@ const KEY_ORDER: &[&str] = &[
     "auth",
     "scripts",
     "before",
+    "beforeEnabled",
     "after",
+    "afterEnabled",
     "variables",
     "type",
     "key",
@@ -149,9 +151,23 @@ fn clean(value: &Value) -> Value {
                 {
                     continue;
                 }
-                let cleaned = clean(v);
-                if k == "scripts" && cleaned.as_object().is_some_and(|o| o.is_empty()) {
-                    continue;
+                let mut cleaned = clean(v);
+                if k == "scripts"
+                    && let Some(obj) = cleaned.as_object_mut()
+                {
+                    if !obj.contains_key("before")
+                        || obj.get("beforeEnabled") == Some(&Value::Bool(true))
+                    {
+                        obj.remove("beforeEnabled");
+                    }
+                    if !obj.contains_key("after")
+                        || obj.get("afterEnabled") == Some(&Value::Bool(true))
+                    {
+                        obj.remove("afterEnabled");
+                    }
+                    if obj.is_empty() {
+                        continue;
+                    }
                 }
                 out.insert(k.clone(), cleaned);
             }
@@ -1738,5 +1754,23 @@ mod script_file_tests {
         ))
         .unwrap();
         assert!(!without.contains("scripts"), "{without}");
+
+        let disabled = render(&template_document(
+            "a",
+            "Login",
+            &json!({
+                "method": "GET",
+                "url": "x",
+                "scripts": {
+                    "before": "console.log('hi');",
+                    "beforeEnabled": false,
+                    "after": "",
+                    "afterEnabled": false
+                }
+            }),
+        ))
+        .unwrap();
+        assert!(disabled.contains("beforeEnabled: false\n"), "{disabled}");
+        assert!(!disabled.contains("afterEnabled"), "{disabled}");
     }
 }

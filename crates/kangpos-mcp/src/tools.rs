@@ -6,7 +6,10 @@ use kangpos_core::http::{self, HttpResponse, HttpState, SendOptions};
 use kangpos_core::importers::curl::parse_curl;
 use kangpos_core::importers::parse_import_text;
 use kangpos_core::request::{build_request, normalize_url_query, to_curl, to_send_input};
-use kangpos_core::scripts::{ScriptExecutionReport, run_after_script, run_before_script};
+use kangpos_core::scripts::{
+    ScriptExecOptions, ScriptExecutionReport, run_after_script_with_options,
+    run_before_script_with_options,
+};
 use kangpos_core::storage::{
     CreateHistoryInput, CreateTemplateInput, DatabaseManager, Environment, HistoryStatusFilter,
     Template, TemplateOrderInput, UpdateEnvironmentInput, UpdateSpaceInput, UpdateTemplateInput,
@@ -1426,22 +1429,37 @@ async fn execute_request(
     let mut secrets: Vec<String> = Vec::new();
     collect_secrets(&env_vars, &mut secrets);
 
+    let options = SendOptions {
+        timeout_ms,
+        follow_redirects: true,
+        verify_tls: true,
+    };
+    let env_name = target_env.as_ref().map(|e| e.name.clone());
+
     let mut combined_report = ScriptExecutionReport::default();
     let mut local_vars: BTreeMap<String, String> = BTreeMap::new();
 
-    if !spec.scripts.before.trim().is_empty() {
+    if spec.scripts.should_run_before() {
         let before_script = spec.scripts.before.clone();
         let req_clone = spec.clone();
         let params_clone = spec.params.clone();
         let pv_clone = param_values.clone();
         let env_clone = env_vars.clone();
+        let script_opts = ScriptExecOptions {
+            env_name: env_name.clone(),
+            request_name: template_name.clone(),
+            send_options: options,
+            http_state: Some(Arc::clone(http)),
+            request_id: None,
+        };
         let before_out = tokio::task::spawn_blocking(move || {
-            run_before_script(
+            run_before_script_with_options(
                 &before_script,
                 &req_clone,
                 &params_clone,
                 &pv_clone,
                 &env_clone,
+                &script_opts,
             )
         })
         .await
@@ -1507,11 +1525,6 @@ async fn execute_request(
         },
     };
     let built = build_request(&spec, &ctx);
-    let options = SendOptions {
-        timeout_ms,
-        follow_redirects: true,
-        verify_tls: true,
-    };
     let send_input = to_send_input(&built, Uuid::new_v4().to_string(), options);
     let send_result = http::send(http, send_input).await;
 
@@ -1521,7 +1534,7 @@ async fn execute_request(
 
     match send_result {
         Ok(resp) => {
-            if !spec.scripts.after.trim().is_empty() {
+            if spec.scripts.should_run_after() {
                 let after_script = spec.scripts.after.clone();
                 let req_clone = spec.clone();
                 let resp_clone = resp.clone();
@@ -1529,8 +1542,15 @@ async fn execute_request(
                 let pv_clone = param_values.clone();
                 let env_clone = env_vars.clone();
                 let locals_clone = local_vars.clone();
+                let script_opts = ScriptExecOptions {
+                    env_name: env_name.clone(),
+                    request_name: template_name.clone(),
+                    send_options: options,
+                    http_state: Some(Arc::clone(http)),
+                    request_id: None,
+                };
                 let after_out = tokio::task::spawn_blocking(move || {
-                    run_after_script(
+                    run_after_script_with_options(
                         &after_script,
                         &req_clone,
                         &resp_clone,
@@ -1538,6 +1558,7 @@ async fn execute_request(
                         &pv_clone,
                         &env_clone,
                         &locals_clone,
+                        &script_opts,
                     )
                 })
                 .await
