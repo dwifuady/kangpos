@@ -227,6 +227,62 @@ pub fn render_request_pane(
                                         ),
                                 ),
                         )
+                        .when(spec.scripts.has_any(), |row| {
+                            let scripts_on = spec.scripts.any_enabled();
+                            row.child(
+                                h_flex()
+                                    .id("req-toggle-scripts-btn")
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(if scripts_on {
+                                        palette.hairline
+                                    } else {
+                                        palette.warning.opacity(0.45)
+                                    })
+                                    .bg(if scripts_on {
+                                        arc.canvas_bg
+                                    } else {
+                                        palette.warning.opacity(0.10)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if scripts_on {
+                                            palette.subtle_hover
+                                        } else {
+                                            palette.warning.opacity(0.16)
+                                        })
+                                    })
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_all_scripts_enabled(cx);
+                                    }))
+                                    .child(Icon::new(IconName::Code).size(px(12.5)).text_color(
+                                        if scripts_on {
+                                            arc.space_accent
+                                        } else {
+                                            palette.warning
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(if scripts_on {
+                                                palette.text_secondary
+                                            } else {
+                                                palette.warning
+                                            })
+                                            .child(if scripts_on {
+                                                "Scripts"
+                                            } else {
+                                                "Scripts off"
+                                            }),
+                                    ),
+                            )
+                        })
                         .child(if is_sending {
                             h_flex()
                                 .id("req-cancel-btn")
@@ -543,9 +599,13 @@ pub fn render_request_pane(
                     ))
                     .child(render_section_tab(
                         "Scripts",
-                        (!spec.scripts.before.trim().is_empty()
-                            || !spec.scripts.after.trim().is_empty())
-                        .then(|| "•".to_string()),
+                        if !spec.scripts.has_any() {
+                            None
+                        } else if spec.scripts.any_enabled() {
+                            Some("•".to_string())
+                        } else {
+                            Some("off".to_string())
+                        },
                         active_section == RequestSection::Scripts,
                         RequestSection::Scripts,
                         arc,
@@ -593,7 +653,7 @@ pub fn render_request_pane(
                         cx,
                     ),
                     RequestSection::Scripts => {
-                        render_scripts_section(editors, active_script_tab, arc, palette, cx)
+                        render_scripts_section(spec, editors, active_script_tab, arc, palette, cx)
                     }
                 },
             ))
@@ -2698,39 +2758,66 @@ fn render_param_defs_section(
 }
 
 fn render_scripts_section(
+    spec: &RequestSpec,
     editors: &RequestEditors,
     active_script_tab: ScriptTab,
     arc: ArcSpaceTheme,
     palette: StudioPalette,
     cx: &mut Context<KangPosView>,
 ) -> AnyElement {
-    let tab_btn =
-        |id: &'static str, label: &'static str, tab: ScriptTab, cx: &mut Context<KangPosView>| {
-            let active = active_script_tab == tab;
-            div()
-                .id(id)
-                .px(px(8.0))
-                .py(px(2.5))
-                .rounded(px(6.0))
-                .text_size(px(11.0))
-                .font_weight(if active {
-                    gpui_kit::FontWeight::SEMIBOLD
+    let tab_btn = |id: &'static str,
+                   label: &'static str,
+                   tab: ScriptTab,
+                   has_code: bool,
+                   enabled: bool,
+                   cx: &mut Context<KangPosView>| {
+        let active = active_script_tab == tab;
+        h_flex()
+            .id(id)
+            .px(px(8.0))
+            .py(px(2.5))
+            .rounded(px(6.0))
+            .gap(px(5.0))
+            .items_center()
+            .text_size(px(11.0))
+            .font_weight(if active {
+                gpui_kit::FontWeight::SEMIBOLD
+            } else {
+                gpui_kit::FontWeight::MEDIUM
+            })
+            .cursor_pointer()
+            .when(active, |d| {
+                d.bg(arc.space_accent_soft).text_color(arc.space_accent)
+            })
+            .when(!active, |d| {
+                d.text_color(palette.text_muted)
+                    .hover(|s| s.bg(palette.subtle_hover).text_color(palette.text_primary))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_script_tab(tab, cx);
+            }))
+            .child(label)
+            .when(has_code, |row| {
+                row.child(div().size(px(5.5)).rounded(px(99.0)).bg(if enabled {
+                    arc.space_accent
                 } else {
-                    gpui_kit::FontWeight::MEDIUM
-                })
-                .cursor_pointer()
-                .when(active, |d| {
-                    d.bg(arc.space_accent_soft).text_color(arc.space_accent)
-                })
-                .when(!active, |d| {
-                    d.text_color(palette.text_muted)
-                        .hover(|s| s.bg(palette.subtle_hover).text_color(palette.text_primary))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_script_tab(tab, cx);
+                    palette.warning
                 }))
-                .child(label)
-        };
+            })
+    };
+
+    let (active_enabled, active_has_code, active_label) = match active_script_tab {
+        ScriptTab::Before => (
+            spec.scripts.before_enabled,
+            spec.scripts.has_before(),
+            "Before-request",
+        ),
+        ScriptTab::After => (
+            spec.scripts.after_enabled,
+            spec.scripts.has_after(),
+            "After-response",
+        ),
+    };
 
     v_flex()
         .size_full()
@@ -2751,22 +2838,121 @@ fn render_scripts_section(
                             "script-before",
                             "Before Request",
                             ScriptTab::Before,
+                            spec.scripts.has_before(),
+                            spec.scripts.before_enabled,
                             cx,
                         ))
                         .child(tab_btn(
                             "script-after",
                             "After Response",
                             ScriptTab::After,
+                            spec.scripts.has_after(),
+                            spec.scripts.after_enabled,
                             cx,
                         )),
                 )
                 .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(palette.text_muted)
-                        .child("Saved with template & folder sync"),
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            h_flex()
+                                .id("script-enable-toggle")
+                                .h(px(22.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .gap(px(5.0))
+                                .items_center()
+                                .border_1()
+                                .border_color(if active_enabled {
+                                    palette.success.opacity(0.35)
+                                } else {
+                                    palette.warning.opacity(0.45)
+                                })
+                                .bg(if active_enabled {
+                                    palette.success.opacity(0.10)
+                                } else {
+                                    palette.warning.opacity(0.10)
+                                })
+                                .hover(|s| {
+                                    s.bg(if active_enabled {
+                                        palette.success.opacity(0.16)
+                                    } else {
+                                        palette.warning.opacity(0.16)
+                                    })
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_script_enabled(active_script_tab, cx);
+                                }))
+                                .child(div().size(px(6.0)).rounded(px(99.0)).bg(
+                                    if active_enabled {
+                                        palette.success
+                                    } else {
+                                        palette.warning
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(if active_enabled {
+                                            palette.success
+                                        } else {
+                                            palette.warning
+                                        })
+                                        .child(if active_enabled {
+                                            "Enabled"
+                                        } else {
+                                            "Disabled"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child("Saved with template & folder sync"),
+                        ),
                 ),
         )
+        .when(!active_enabled && active_has_code, |col| {
+            col.child(
+                h_flex()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .bg(palette.warning.opacity(0.09))
+                    .border_b_1()
+                    .border_color(palette.warning.opacity(0.25))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.warning)
+                            .child(format!(
+                                "{active_label} script is disabled and will be skipped when sending."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("script-reenable-btn")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(palette.warning.opacity(0.16))
+                            .hover(|s| s.bg(palette.warning.opacity(0.24)))
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.warning)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_script_enabled(active_script_tab, cx);
+                            }))
+                            .child("Enable"),
+                    ),
+            )
+        })
         .child(
             div().flex_1().min_h_0().w_full().child(
                 Editor::new(match active_script_tab {

@@ -4,18 +4,32 @@
 // limits so runaway scripts cannot hang the desktop app.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use boa_engine::{Context, JsString, Source, js_string};
+use boa_engine::builtins::promise::PromiseState;
+use boa_engine::object::builtins::JsPromise;
+use boa_engine::{Context, JsString, JsValue, NativeFunction, Source, js_string};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::http::HttpResponse;
+use crate::http::{self, HttpResponse, HttpState, RequestBody, SendOptions, SendRequestInput};
 use crate::request::{format_url_with_query, normalize_url_query};
 use crate::variables::param_value;
-use crate::{EnvVariable, HttpMethod, KeyValue, ParamValues, RequestSpec, TemplateParam};
+use crate::{BodyType, EnvVariable, HttpMethod, KeyValue, ParamValues, RequestSpec, TemplateParam};
 
 const SCRIPT_LOOP_LIMIT: u64 = 100_000;
 const SCRIPT_RECURSION_LIMIT: usize = 128;
+const MAX_SCRIPT_SUBREQUESTS: usize = 20;
+
+#[derive(Clone, Default)]
+pub struct ScriptExecOptions {
+    pub env_name: Option<String>,
+    pub request_name: Option<String>,
+    pub send_options: SendOptions,
+    pub http_state: Option<Arc<HttpState>>,
+    pub request_id: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +131,8 @@ struct JsHeaderEntry {
 #[serde(rename_all = "camelCase")]
 struct JsRequestBody {
     raw: String,
+    #[serde(default)]
+    mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +144,122 @@ struct JsRequestSnapshot {
     body: JsRequestBody,
 }
 
-const PM_BOOTSTRAP: &str = r#"
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsSendRequestInput {
+    url: String,
+    #[serde(default = "default_get_method")]
+    method: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+    #[serde(default)]
+    body: RequestBody,
+}
+
+fn default_get_method() -> String {
+    "GET".to_string()
+}
+
+struct SubrequestRunner {
+    send_options: SendOptions,
+    http_state: Option<Arc<HttpState>>,
+    request_id: Option<String>,
+    count: AtomicUsize,
+}
+
+impl SubrequestRunner {
+    fn execute(&self, raw_json: &str) -> String {
+        let seen = self.count.fetch_add(1, Ordering::Relaxed);
+        if seen >= MAX_SCRIPT_SUBREQUESTS {
+            return json!({
+                "error": format!("pm.sendRequest limit exceeded (max {MAX_SCRIPT_SUBREQUESTS} requests per script)")
+            })
+            .to_string();
+        }
+
+        let parsed: JsSendRequestInput = match serde_json::from_str(raw_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({ "error": format!("Invalid pm.sendRequest arguments: {e}") })
+                    .to_string();
+            }
+        };
+
+        if parsed.url.trim().is_empty() {
+            return json!({ "error": "pm.sendRequest requires a non-empty url" }).to_string();
+        }
+
+        let req_id = self
+            .request_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let send_input = SendRequestInput {
+            request_id: req_id,
+            method: parsed.method,
+            url: parsed.url,
+            headers: parsed.headers,
+            body: parsed.body,
+            options: self.send_options,
+        };
+        let http_state = self
+            .http_state
+            .clone()
+            .unwrap_or_else(|| Arc::new(HttpState::default()));
+
+        let result = run_http_sync(http_state, send_input);
+        match result {
+            Ok(resp) => {
+                let headers: Vec<JsHeaderEntry> = resp
+                    .headers
+                    .into_iter()
+                    .map(|(key, value)| JsHeaderEntry { key, value })
+                    .collect();
+                json!({
+                    "response": {
+                        "code": resp.status,
+                        "status": resp.status_text,
+                        "responseTime": resp.duration_ms as u64,
+                        "responseSize": resp.size_bytes,
+                        "headers": headers,
+                        "body": resp.body,
+                    }
+                })
+                .to_string()
+            }
+            Err(err) => json!({ "error": err }).to_string(),
+        }
+    }
+}
+
+fn run_http_sync(
+    http_state: Arc<HttpState>,
+    send_input: SendRequestInput,
+) -> Result<HttpResponse, String> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        handle.spawn(async move {
+            let res = http::send(&http_state, send_input).await;
+            let _ = tx.send(res);
+        });
+        return rx
+            .recv()
+            .unwrap_or_else(|_| Err("HTTP subrequest worker dropped".into()));
+    }
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP runtime: {e}"))?;
+        rt.block_on(http::send(&http_state, send_input))
+    })
+    .join()
+    .unwrap_or_else(|_| Err("HTTP subrequest thread panicked".into()))
+}
+
+const PM_BOOTSTRAP: &str = r##"
 (function () {
     var __input = JSON.parse(__kp_input_json);
     var __env = Object.assign({}, __input.env || {});
@@ -138,6 +269,62 @@ const PM_BOOTSTRAP: &str = r#"
     var __logs = [];
     var __tests = [];
     var __legacyTests = {};
+    var __asyncError = null;
+
+    if (typeof globalThis.btoa !== "function") {
+        var __b64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        globalThis.btoa = function (input) {
+            var str = String(input == null ? "" : input);
+            var out = "";
+            for (var i = 0; i < str.length; i += 3) {
+                var c1 = str.charCodeAt(i);
+                var c2 = i + 1 < str.length ? str.charCodeAt(i + 1) : NaN;
+                var c3 = i + 2 < str.length ? str.charCodeAt(i + 2) : NaN;
+                if (c1 > 255 || (!isNaN(c2) && c2 > 255) || (!isNaN(c3) && c3 > 255)) {
+                    throw new Error("btoa: string contains characters outside Latin1 range");
+                }
+                var b1 = c1 >> 2;
+                var b2 = ((c1 & 3) << 4) | (isNaN(c2) ? 0 : (c2 >> 4));
+                var b3 = isNaN(c2) ? 64 : (((c2 & 15) << 2) | (isNaN(c3) ? 0 : (c3 >> 6)));
+                var b4 = isNaN(c3) ? 64 : (c3 & 63);
+                out += __b64Chars.charAt(b1) + __b64Chars.charAt(b2)
+                    + (b3 === 64 ? "=" : __b64Chars.charAt(b3))
+                    + (b4 === 64 ? "=" : __b64Chars.charAt(b4));
+            }
+            return out;
+        };
+    }
+
+    if (typeof globalThis.atob !== "function") {
+        var __b64Lookup = {};
+        var __b64Alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (var __bi = 0; __bi < __b64Alpha.length; __bi++) {
+            __b64Lookup[__b64Alpha.charAt(__bi)] = __bi;
+        }
+        globalThis.atob = function (input) {
+            var str = String(input == null ? "" : input).replace(/[\t\n\f\r ]+/g, "");
+            if (str.length % 4 === 1) throw new Error("atob: invalid base64 string");
+            str = str.replace(/=+$/, "");
+            var out = "";
+            var bc = 0, bs = 0;
+            for (var i = 0; i < str.length; i++) {
+                var idx = __b64Lookup[str.charAt(i)];
+                if (idx === undefined) throw new Error("atob: invalid character in base64 string");
+                bs = bc % 4 ? bs * 64 + idx : idx;
+                if (bc++ % 4) {
+                    out += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)));
+                }
+            }
+            return out;
+        };
+    }
+
+    function __formatError(err) {
+        if (err instanceof Error) {
+            return err.name && err.message ? err.name + ": " + err.message : (err.message || String(err));
+        }
+        return __stringify(err);
+    }
 
     function __stringify(val) {
         if (val === undefined) return "undefined";
@@ -195,14 +382,24 @@ const PM_BOOTSTRAP: &str = r#"
         return Object.prototype.hasOwnProperty.call(__env, String(key));
     }
 
-    var __envStore = {
-        get: __envGet,
-        set: __envSet,
-        unset: __envUnset,
-        has: __envHas,
-        toObject: function () { return Object.assign({}, __env); },
-        replaceIn: function (tpl) { return __replaceIn(tpl, __envGet); }
-    };
+    function __makeEnvStore(name) {
+        var store = {
+            get: __envGet,
+            set: __envSet,
+            unset: __envUnset,
+            has: __envHas,
+            toObject: function () { return Object.assign({}, __env); },
+            replaceIn: function (tpl) { return __replaceIn(tpl, __envGet); }
+        };
+        if (name !== undefined) {
+            store.name = name;
+        }
+        return store;
+    }
+
+    var __envStore = __makeEnvStore(__input.envName != null ? String(__input.envName) : undefined);
+    var __collectionVarsStore = __makeEnvStore(undefined);
+    var __globalsStore = __makeEnvStore(undefined);
 
     function __varGet(key) {
         var k = String(key);
@@ -232,20 +429,43 @@ const PM_BOOTSTRAP: &str = r#"
         }
     };
 
-    function __makeHeaders(list) {
+    function __makePropertyList(list, caseInsensitive, stringSep) {
         var entries = (list || []).map(function (h) {
-            return { key: String(h.key || ""), value: String(h.value || "") };
+            return { key: String(h.key || ""), value: String(h.value == null ? "" : h.value) };
         });
 
+        function normKey(k) {
+            var s = String(k || "");
+            return caseInsensitive ? s.toLowerCase() : s;
+        }
+
         function findIndex(name) {
-            var lower = String(name || "").toLowerCase();
+            var target = normKey(name);
             for (var i = 0; i < entries.length; i++) {
-                if (entries[i].key.toLowerCase() === lower) return i;
+                if (normKey(entries[i].key) === target) return i;
             }
             return -1;
         }
 
-        return {
+        function parseItem(item) {
+            if (typeof item === "string" && stringSep) {
+                var idx = item.indexOf(stringSep);
+                if (idx > 0) {
+                    var k = item.slice(0, idx).trim();
+                    var v = item.slice(idx + stringSep.length);
+                    if (stringSep === ":") v = v.trim();
+                    return { key: k, value: v };
+                }
+                return null;
+            }
+            if (item && typeof item === "object" && item.key != null) {
+                if (item.disabled) return null;
+                return { key: String(item.key), value: String(item.value == null ? "" : item.value) };
+            }
+            return null;
+        }
+
+        var listApi = {
             get: function (name) {
                 var idx = findIndex(name);
                 return idx >= 0 ? entries[idx].value : undefined;
@@ -253,27 +473,50 @@ const PM_BOOTSTRAP: &str = r#"
             has: function (name) {
                 return findIndex(name) >= 0;
             },
-            add: function (header) {
-                if (header && header.key != null) {
-                    entries.push({ key: String(header.key), value: String(header.value == null ? "" : header.value) });
-                }
+            add: function (item) {
+                var parsed = parseItem(item);
+                if (parsed) entries.push(parsed);
             },
-            upsert: function (header) {
-                if (!header || header.key == null) return;
-                var idx = findIndex(header.key);
-                var val = String(header.value == null ? "" : header.value);
+            upsert: function (item) {
+                var parsed = parseItem(item);
+                if (!parsed) return;
+                var idx = findIndex(parsed.key);
                 if (idx >= 0) {
-                    entries[idx].value = val;
+                    entries[idx].value = parsed.value;
                 } else {
-                    entries.push({ key: String(header.key), value: val });
+                    entries.push(parsed);
                 }
             },
-            remove: function (name) {
-                var lower = String(name || "").toLowerCase();
-                entries = entries.filter(function (h) { return h.key.toLowerCase() !== lower; });
+            remove: function (nameOrPred) {
+                if (typeof nameOrPred === "function") {
+                    entries = entries.filter(function (h, i) { return !nameOrPred(h, i); });
+                } else {
+                    var target = normKey(nameOrPred);
+                    entries = entries.filter(function (h) { return normKey(h.key) !== target; });
+                }
             },
             all: function () {
                 return entries.map(function (h) { return { key: h.key, value: h.value }; });
+            },
+            each: function (fn) {
+                for (var i = 0; i < entries.length; i++) {
+                    fn(entries[i], i);
+                }
+            },
+            map: function (fn) {
+                return entries.map(fn);
+            },
+            filter: function (fn) {
+                return entries.filter(fn);
+            },
+            count: function () {
+                return entries.length;
+            },
+            clear: function () {
+                entries = [];
+            },
+            idx: function (i) {
+                return entries[i];
             },
             toObject: function () {
                 var obj = {};
@@ -286,16 +529,305 @@ const PM_BOOTSTRAP: &str = r#"
                 return entries.map(function (h) { return { key: h.key, value: h.value }; });
             }
         };
+        Object.defineProperty(listApi, "members", {
+            get: function () { return entries; },
+            enumerable: true
+        });
+        return listApi;
     }
 
-    var __reqInput = __input.request || { method: "GET", url: "", headers: [], body: { raw: "" } };
+    function __makeHeaders(list) {
+        return __makePropertyList(list, true, ":");
+    }
+
+    function __splitHost(hostStr) {
+        if (!hostStr) return [];
+        var parts = [];
+        var cur = "";
+        var inBraces = 0;
+        var inBrackets = 0;
+        for (var i = 0; i < hostStr.length; i++) {
+            var ch = hostStr[i];
+            if (ch === "{" && hostStr[i + 1] === "{") { inBraces++; cur += "{{"; i++; continue; }
+            if (ch === "}" && hostStr[i + 1] === "}" && inBraces > 0) { inBraces--; cur += "}}"; i++; continue; }
+            if (ch === "[") { inBrackets++; cur += ch; continue; }
+            if (ch === "]" && inBrackets > 0) { inBrackets--; cur += ch; continue; }
+            if (ch === "." && inBraces === 0 && inBrackets === 0) {
+                parts.push(cur);
+                cur = "";
+            } else {
+                cur += ch;
+            }
+        }
+        parts.push(cur);
+        return parts;
+    }
+
+    function __parseQueryString(qs) {
+        if (!qs) return [];
+        var out = [];
+        var parts = qs.split("&");
+        for (var i = 0; i < parts.length; i++) {
+            var seg = parts[i];
+            if (!seg) continue;
+            var eq = seg.indexOf("=");
+            if (eq >= 0) {
+                out.push({ key: seg.slice(0, eq), value: seg.slice(eq + 1) });
+            } else {
+                out.push({ key: seg, value: "" });
+            }
+        }
+        return out;
+    }
+
+    function __makeUrl(rawUrl) {
+        var queryList = __makePropertyList([], false, "=");
+        var varsList = __makePropertyList([], false, "=");
+        var urlObj = {
+            protocol: undefined,
+            auth: undefined,
+            host: [],
+            port: undefined,
+            path: [],
+            query: queryList,
+            hash: undefined,
+            variables: varsList
+        };
+
+        function parseInto(input) {
+            var s = input == null ? "" : String(input);
+            urlObj.protocol = undefined;
+            urlObj.auth = undefined;
+            urlObj.host = [];
+            urlObj.port = undefined;
+            urlObj.path = [];
+            urlObj.hash = undefined;
+            queryList.clear();
+
+            if (!s) return;
+
+            var hashIdx = s.indexOf("#");
+            var beforeHash = s;
+            if (hashIdx >= 0) {
+                urlObj.hash = s.slice(hashIdx + 1);
+                beforeHash = s.slice(0, hashIdx);
+            }
+
+            var qIdx = beforeHash.indexOf("?");
+            var basePart = beforeHash;
+            if (qIdx >= 0) {
+                var qs = beforeHash.slice(qIdx + 1);
+                basePart = beforeHash.slice(0, qIdx);
+                var qItems = __parseQueryString(qs);
+                for (var qi = 0; qi < qItems.length; qi++) {
+                    queryList.add(qItems[qi]);
+                }
+            }
+
+            if (!basePart) return;
+
+            var schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(basePart);
+            var rest;
+            if (schemeMatch) {
+                urlObj.protocol = schemeMatch[1];
+                rest = schemeMatch[2];
+            } else if (basePart.charAt(0) === "/") {
+                urlObj.path = basePart.slice(1).split("/");
+                return;
+            } else {
+                rest = basePart;
+            }
+
+            var slashIdx = rest.indexOf("/");
+            var authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+            if (slashIdx >= 0) {
+                urlObj.path = rest.slice(slashIdx + 1).split("/");
+            }
+
+            var hostPort = authority;
+            var atIdx = authority.lastIndexOf("@");
+            if (atIdx >= 0) {
+                var authStr = authority.slice(0, atIdx);
+                hostPort = authority.slice(atIdx + 1);
+                var colonAuth = authStr.indexOf(":");
+                if (colonAuth >= 0) {
+                    urlObj.auth = { user: authStr.slice(0, colonAuth), password: authStr.slice(colonAuth + 1) };
+                } else {
+                    urlObj.auth = { user: authStr, password: "" };
+                }
+            }
+
+            var hostStr = hostPort;
+            if (hostPort.charAt(0) === "[") {
+                var closeBr = hostPort.indexOf("]");
+                if (closeBr >= 0 && hostPort.charAt(closeBr + 1) === ":") {
+                    hostStr = hostPort.slice(0, closeBr + 1);
+                    urlObj.port = hostPort.slice(closeBr + 2);
+                }
+            } else {
+                var portMatch = /^(.*):(\d+|\{\{[^}]+\}\})$/.exec(hostPort);
+                if (portMatch) {
+                    hostStr = portMatch[1];
+                    urlObj.port = portMatch[2];
+                }
+            }
+
+            urlObj.host = __splitHost(hostStr);
+        }
+
+        urlObj.getHost = function () {
+            if (Array.isArray(urlObj.host)) return urlObj.host.join(".");
+            return urlObj.host == null ? "" : String(urlObj.host);
+        };
+
+        urlObj.getPath = function () {
+            if (Array.isArray(urlObj.path) && urlObj.path.length > 0) {
+                return "/" + urlObj.path.join("/");
+            }
+            if (typeof urlObj.path === "string" && urlObj.path.length > 0) {
+                return urlObj.path.charAt(0) === "/" ? urlObj.path : "/" + urlObj.path;
+            }
+            if (urlObj.getHost() || urlObj.protocol) {
+                return "/";
+            }
+            return "";
+        };
+
+        urlObj.getQueryString = function () {
+            var all = queryList.all();
+            if (!all.length) return "";
+            return all.map(function (q) {
+                return q.key + "=" + q.value;
+            }).join("&");
+        };
+
+        urlObj.getPathWithQuery = function () {
+            var p = urlObj.getPath();
+            var qs = urlObj.getQueryString();
+            return qs ? p + "?" + qs : p;
+        };
+
+        urlObj.getRemote = function (forcePort) {
+            var h = urlObj.getHost();
+            var p = urlObj.port;
+            if (!p && forcePort) {
+                p = urlObj.protocol === "https" ? "443" : (urlObj.protocol === "http" ? "80" : undefined);
+            }
+            return p ? h + ":" + p : h;
+        };
+
+        urlObj.toString = function () {
+            var out = "";
+            if (urlObj.protocol) out += urlObj.protocol + "://";
+            if (urlObj.auth && (urlObj.auth.user || urlObj.auth.password)) {
+                out += String(urlObj.auth.user || "");
+                if (urlObj.auth.password) out += ":" + String(urlObj.auth.password);
+                out += "@";
+            }
+            var host = urlObj.getHost();
+            if (host) out += host;
+            if (urlObj.port !== undefined && urlObj.port !== null && String(urlObj.port) !== "") {
+                out += ":" + String(urlObj.port);
+            }
+            if (Array.isArray(urlObj.path) && urlObj.path.length > 0) {
+                out += "/" + urlObj.path.join("/");
+            } else if (typeof urlObj.path === "string" && urlObj.path.length > 0) {
+                out += urlObj.path.charAt(0) === "/" ? urlObj.path : "/" + urlObj.path;
+            }
+            var qs = urlObj.getQueryString();
+            if (qs) out += "?" + qs;
+            if (urlObj.hash !== undefined && urlObj.hash !== null) {
+                out += "#" + String(urlObj.hash);
+            }
+            return out;
+        };
+
+        urlObj.getRaw = urlObj.toString;
+        urlObj.valueOf = urlObj.toString;
+        urlObj.toJSON = urlObj.toString;
+
+        urlObj.update = function (next) {
+            if (next && typeof next === "object" && typeof next.toString === "function") {
+                parseInto(next.toString());
+            } else {
+                parseInto(next);
+            }
+        };
+
+        urlObj.addQueryParams = function (params) {
+            if (typeof params === "string") {
+                var items = __parseQueryString(params.replace(/^\?/, ""));
+                for (var i = 0; i < items.length; i++) queryList.add(items[i]);
+            } else if (Array.isArray(params)) {
+                for (var j = 0; j < params.length; j++) queryList.add(params[j]);
+            } else if (params && typeof params === "object") {
+                if (params.key != null) {
+                    queryList.add(params);
+                } else {
+                    var keys = Object.keys(params);
+                    for (var k = 0; k < keys.length; k++) {
+                        queryList.add({ key: keys[k], value: params[keys[k]] });
+                    }
+                }
+            }
+        };
+
+        urlObj.removeQueryParams = function (params) {
+            if (typeof params === "string") {
+                queryList.remove(params);
+            } else if (Array.isArray(params)) {
+                for (var i = 0; i < params.length; i++) {
+                    var item = params[i];
+                    queryList.remove(typeof item === "string" ? item : (item && item.key));
+                }
+            }
+        };
+
+        Object.defineProperty(urlObj, "raw", {
+            get: function () { return urlObj.toString(); },
+            set: function (v) { urlObj.update(v); },
+            enumerable: true
+        });
+
+        ["includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "replace", "match", "split", "slice", "trim"].forEach(function (fnName) {
+            urlObj[fnName] = function () {
+                var str = urlObj.toString();
+                return String.prototype[fnName].apply(str, arguments);
+            };
+        });
+
+        parseInto(rawUrl);
+        return urlObj;
+    }
+
+    var __reqInput = __input.request || { method: "GET", url: "", headers: [], body: { raw: "", mode: "none" } };
     var __reqHeaders = __makeHeaders(__reqInput.headers);
+    var __reqUrl = __makeUrl(String(__reqInput.url || ""));
+    var __reqBody = {
+        mode: String((__reqInput.body && __reqInput.body.mode) || "raw"),
+        raw: String((__reqInput.body && __reqInput.body.raw) || ""),
+        toString: function () { return String(this.raw == null ? "" : this.raw); },
+        update: function (next) {
+            if (typeof next === "string") {
+                this.raw = next;
+            } else if (next && typeof next === "object" && next.raw !== undefined) {
+                this.raw = String(next.raw == null ? "" : next.raw);
+                if (next.mode) this.mode = String(next.mode);
+            }
+        }
+    };
     var __request = {
         method: String(__reqInput.method || "GET"),
-        url: String(__reqInput.url || ""),
         headers: __reqHeaders,
-        body: { raw: String((__reqInput.body && __reqInput.body.raw) || "") }
+        body: __reqBody,
+        addHeader: function (header) { __reqHeaders.add(header); },
+        removeHeader: function (name) { __reqHeaders.remove(name); }
     };
+    Object.defineProperty(__request, "url", {
+        get: function () { return __reqUrl; },
+        set: function (v) { __reqUrl.update(v); },
+        enumerable: true
+    });
 
     function __deepEqual(a, b) {
         if (a === b) return true;
@@ -511,9 +1043,7 @@ const PM_BOOTSTRAP: &str = r#"
         return makeAssertion(false);
     }
 
-    var __response = undefined;
-    if (__input.response) {
-        var r = __input.response;
+    function __makeResponse(r) {
         var respHeaders = __makeHeaders(r.headers);
         var respBodyText = r.body == null ? "" : String(r.body);
         var parsedJsonCached = undefined;
@@ -611,9 +1141,10 @@ const PM_BOOTSTRAP: &str = r#"
             }
         });
 
-        __response = {
+        return {
             code: r.code,
             status: r.status,
+            reason: function () { return r.status; },
             responseTime: r.responseTime,
             responseSize: r.responseSize,
             headers: respHeaders,
@@ -621,23 +1152,270 @@ const PM_BOOTSTRAP: &str = r#"
             json: parseJson,
             to: responseTo
         };
+    }
 
-        globalThis.responseBody = respBodyText;
-        globalThis.responseCode = { code: r.code, name: r.status, detail: r.status };
+    var __response = undefined;
+    if (__input.response) {
+        __response = __makeResponse(__input.response);
+        globalThis.responseBody = __response.text();
+        globalThis.responseCode = {
+            code: __response.code,
+            name: __response.status,
+            detail: __response.status
+        };
+    }
+
+    function __normalizeSendRequest(req) {
+        if (typeof req === "string") {
+            return { url: req, method: "GET", headers: [], body: { type: "none" } };
+        }
+        if (!req || typeof req !== "object") {
+            throw new TypeError("pm.sendRequest expects a URL string or request object");
+        }
+        var url = req.url == null
+            ? ""
+            : (typeof req.url === "object" && typeof req.url.toString === "function"
+                ? req.url.toString()
+                : String(req.url));
+        var method = req.method ? String(req.method).toUpperCase() : "GET";
+        var headers = [];
+
+        function pushHeader(k, v) {
+            var key = String(k == null ? "" : k).trim();
+            if (!key) return;
+            headers.push([key, v == null ? "" : String(v)]);
+        }
+
+        function hasHeader(name) {
+            var lower = name.toLowerCase();
+            for (var i = 0; i < headers.length; i++) {
+                if (headers[i][0].toLowerCase() === lower) return true;
+            }
+            return false;
+        }
+
+        var rawHeaders = req.header !== undefined ? req.header : req.headers;
+        if (typeof rawHeaders === "string") {
+            var lines = rawHeaders.split(/\r?\n/);
+            for (var li = 0; li < lines.length; li++) {
+                var line = lines[li];
+                var ci = line.indexOf(":");
+                if (ci > 0) pushHeader(line.slice(0, ci), line.slice(ci + 1).trim());
+            }
+        } else if (Array.isArray(rawHeaders)) {
+            for (var hi = 0; hi < rawHeaders.length; hi++) {
+                var h = rawHeaders[hi];
+                if (typeof h === "string") {
+                    var c = h.indexOf(":");
+                    if (c > 0) pushHeader(h.slice(0, c), h.slice(c + 1).trim());
+                } else if (h && typeof h === "object" && !h.disabled && h.key != null) {
+                    pushHeader(h.key, h.value);
+                }
+            }
+        } else if (rawHeaders && typeof rawHeaders === "object") {
+            if (typeof rawHeaders.all === "function") {
+                var allH = rawHeaders.all();
+                for (var ai = 0; ai < allH.length; ai++) {
+                    if (allH[ai] && allH[ai].key != null) pushHeader(allH[ai].key, allH[ai].value);
+                }
+            } else {
+                var hKeys = Object.keys(rawHeaders);
+                for (var ki = 0; ki < hKeys.length; ki++) {
+                    var hk = hKeys[ki];
+                    if (rawHeaders[hk] !== undefined && rawHeaders[hk] !== null) {
+                        pushHeader(hk, rawHeaders[hk]);
+                    }
+                }
+            }
+        }
+
+        if (req.auth && typeof req.auth === "object") {
+            var authType = String(req.auth.type || "").toLowerCase();
+            function authParam(list, key) {
+                if (!list) return "";
+                if (Array.isArray(list)) {
+                    for (var i = 0; i < list.length; i++) {
+                        if (list[i] && list[i].key === key) {
+                            return String(list[i].value == null ? "" : list[i].value);
+                        }
+                    }
+                    return "";
+                }
+                return list[key] == null ? "" : String(list[key]);
+            }
+            if (authType === "bearer" && !hasHeader("authorization")) {
+                var tok = authParam(req.auth.bearer, "token");
+                if (tok) pushHeader("Authorization", "Bearer " + tok);
+            } else if (authType === "basic" && !hasHeader("authorization")) {
+                var u = authParam(req.auth.basic, "username");
+                var p = authParam(req.auth.basic, "password");
+                pushHeader("Authorization", "Basic " + globalThis.btoa(u + ":" + p));
+            } else if (authType === "apikey") {
+                var ak = authParam(req.auth.apikey, "key");
+                var av = authParam(req.auth.apikey, "value");
+                var aIn = authParam(req.auth.apikey, "in") || "header";
+                if (ak && aIn === "header" && !hasHeader(ak)) {
+                    pushHeader(ak, av);
+                }
+            }
+        }
+
+        var body = { type: "none" };
+        if (typeof req.body === "string") {
+            body = { type: "raw", content: req.body };
+        } else if (req.body && typeof req.body === "object") {
+            var mode = req.body.mode ? String(req.body.mode).toLowerCase() : "";
+            if (mode === "raw" || (!mode && typeof req.body.raw === "string")) {
+                var rawText = req.body.raw == null
+                    ? ""
+                    : (typeof req.body.raw === "string" ? req.body.raw : JSON.stringify(req.body.raw));
+                body = { type: "raw", content: rawText };
+                if (!hasHeader("content-type")
+                    && req.body.options
+                    && req.body.options.raw
+                    && req.body.options.raw.language === "json") {
+                    pushHeader("Content-Type", "application/json");
+                }
+            } else if (mode === "urlencoded" && Array.isArray(req.body.urlencoded)) {
+                var pairs = [];
+                for (var ui = 0; ui < req.body.urlencoded.length; ui++) {
+                    var row = req.body.urlencoded[ui];
+                    if (!row || row.disabled || row.key == null) continue;
+                    pairs.push(
+                        encodeURIComponent(String(row.key)) + "="
+                        + encodeURIComponent(String(row.value == null ? "" : row.value))
+                    );
+                }
+                body = { type: "raw", content: pairs.join("&") };
+                if (!hasHeader("content-type")) {
+                    pushHeader("Content-Type", "application/x-www-form-urlencoded");
+                }
+            } else if (mode === "formdata" && Array.isArray(req.body.formdata)) {
+                var fields = [];
+                for (var fi = 0; fi < req.body.formdata.length; fi++) {
+                    var f = req.body.formdata[fi];
+                    if (!f || f.disabled || f.key == null) continue;
+                    var isFile = String(f.type || "").toLowerCase() === "file";
+                    fields.push({
+                        name: String(f.key),
+                        value: String(isFile
+                            ? (f.src != null ? f.src : (f.value || ""))
+                            : (f.value == null ? "" : f.value)),
+                        kind: isFile ? "file" : "text"
+                    });
+                }
+                body = { type: "multipart", fields: fields };
+            } else if (mode === "graphql" && req.body.graphql && typeof req.body.graphql === "object") {
+                var gqlVars = req.body.graphql.variables;
+                if (typeof gqlVars === "string" && gqlVars.trim()) {
+                    try { gqlVars = JSON.parse(gqlVars); } catch (_e) {}
+                }
+                body = {
+                    type: "raw",
+                    content: JSON.stringify({
+                        query: String(req.body.graphql.query || ""),
+                        variables: gqlVars || undefined
+                    })
+                };
+                if (!hasHeader("content-type")) {
+                    pushHeader("Content-Type", "application/json");
+                }
+            } else if (mode !== "none") {
+                body = { type: "raw", content: JSON.stringify(req.body) };
+                if (!hasHeader("content-type")) {
+                    pushHeader("Content-Type", "application/json");
+                }
+            }
+        }
+
+        return { url: url, method: method, headers: headers, body: body };
+    }
+
+    function __sendRequest(req, callback) {
+        var normalized;
+        try {
+            normalized = __normalizeSendRequest(req);
+        } catch (normErr) {
+            if (typeof callback === "function") {
+                return Promise.resolve().then(function () {
+                    try {
+                        callback(normErr, undefined);
+                    } catch (cbErr) {
+                        if (!__asyncError) __asyncError = __formatError(cbErr);
+                    }
+                });
+            }
+            return Promise.reject(normErr);
+        }
+
+        return Promise.resolve().then(function () {
+            var rawResult = __kp_send_request(JSON.stringify(normalized));
+            var parsed = JSON.parse(rawResult);
+            if (parsed.error) {
+                __logs.push({
+                    level: "error",
+                    message: "pm.sendRequest " + normalized.method + " " + normalized.url + " failed: " + parsed.error
+                });
+                var errObj = new Error(parsed.error);
+                if (typeof callback === "function") {
+                    try {
+                        callback(errObj, undefined);
+                    } catch (cbErr) {
+                        if (!__asyncError) __asyncError = __formatError(cbErr);
+                    }
+                    return undefined;
+                }
+                throw errObj;
+            }
+            var r = parsed.response;
+            __logs.push({
+                level: "info",
+                message: "pm.sendRequest " + normalized.method + " " + normalized.url + " -> " + r.code + (r.status ? " " + r.status : "") + " (" + r.responseTime + " ms)"
+            });
+            var respObj = __makeResponse(r);
+            if (typeof callback === "function") {
+                try {
+                    callback(null, respObj);
+                } catch (cbErr) {
+                    if (!__asyncError) __asyncError = __formatError(cbErr);
+                }
+                return respObj;
+            }
+            return respObj;
+        });
     }
 
     globalThis.pm = {
         environment: __envStore,
-        collectionVariables: __envStore,
-        globals: __envStore,
+        collectionVariables: __collectionVarsStore,
+        globals: __globalsStore,
         variables: __variablesStore,
         request: __request,
         response: __response,
+        info: {
+            eventName: String(__input.eventName || "prerequest"),
+            requestName: String(__input.requestName || ""),
+            iteration: 0,
+            iterationCount: 1
+        },
+        sendRequest: __sendRequest,
         test: function (name, fn) {
             var testName = String(name == null ? "Unnamed test" : name);
             try {
-                fn();
-                __tests.push({ name: testName, passed: true, error: null });
+                var ret = fn();
+                if (ret && typeof ret.then === "function") {
+                    var entry = { name: testName, passed: true, error: null };
+                    __tests.push(entry);
+                    ret.then(
+                        function () {},
+                        function (err) {
+                            entry.passed = false;
+                            entry.error = err && err.message ? String(err.message) : __stringify(err);
+                        }
+                    );
+                } else {
+                    __tests.push({ name: testName, passed: true, error: null });
+                }
             } catch (err) {
                 var msg = err && err.message ? String(err.message) : __stringify(err);
                 __tests.push({ name: testName, passed: false, error: msg });
@@ -675,15 +1453,15 @@ const PM_BOOTSTRAP: &str = r#"
             locals: __locals,
             request: {
                 method: String(__request.method || __reqInput.method),
-                url: String(__request.url == null ? "" : __request.url),
+                url: __reqUrl.toString(),
                 headers: __reqHeaders.__snapshot(),
                 body: { raw: String((__request.body && __request.body.raw) == null ? "" : __request.body.raw) }
             },
-            error: errMsg || null
+            error: errMsg || __asyncError || null
         });
     };
 })();
-"#;
+"##;
 
 fn build_env_map(env: &[EnvVariable]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -705,6 +1483,15 @@ fn build_params_map(params: &[TemplateParam], values: &ParamValues) -> BTreeMap<
     map
 }
 
+fn body_mode_name(body_type: BodyType) -> &'static str {
+    match body_type {
+        BodyType::None => "none",
+        BodyType::Json | BodyType::Text | BodyType::Xml => "raw",
+        BodyType::FormUrlencoded => "urlencoded",
+        BodyType::Multipart => "formdata",
+    }
+}
+
 fn request_snapshot(request: &RequestSpec) -> JsRequestSnapshot {
     let url = format_url_with_query(&request.url, &request.query);
     let headers = request
@@ -722,6 +1509,7 @@ fn request_snapshot(request: &RequestSpec) -> JsRequestSnapshot {
         headers,
         body: JsRequestBody {
             raw: request.body.raw.clone(),
+            mode: body_mode_name(request.body.body_type).to_string(),
         },
     }
 }
@@ -775,7 +1563,7 @@ fn apply_request_snapshot(
     out
 }
 
-fn execute_script_inner(script: &str, input_json: Value) -> JsOutput {
+fn execute_script_inner(script: &str, input_json: Value, options: &ScriptExecOptions) -> JsOutput {
     let mut context = Context::default();
     context
         .runtime_limits_mut()
@@ -796,6 +1584,34 @@ fn execute_script_inner(script: &str, input_json: Value) -> JsOutput {
         };
     }
 
+    let runner = Arc::new(SubrequestRunner {
+        send_options: options.send_options,
+        http_state: options.http_state.clone(),
+        request_id: options.request_id.clone(),
+        count: AtomicUsize::new(0),
+    });
+    // SAFETY: The closure captures only `Arc<SubrequestRunner>`, which holds no Boa GC handles.
+    let send_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let arg = args
+                .first()
+                .map(|v| v.to_string(ctx))
+                .transpose()?
+                .map(|s| s.to_std_string_escaped())
+                .unwrap_or_else(|| "{}".to_string());
+            let result_json = runner.execute(&arg);
+            Ok(JsValue::from(JsString::from(result_json.as_str())))
+        })
+    };
+    if let Err(err) =
+        context.register_global_builtin_callable(js_string!("__kp_send_request"), 1, send_fn)
+    {
+        return JsOutput {
+            error: Some(format!("Script host registration error: {err}")),
+            ..Default::default()
+        };
+    }
+
     if let Err(err) = context.eval(Source::from_bytes(PM_BOOTSTRAP.as_bytes())) {
         return JsOutput {
             error: Some(format!("Script bootstrap error: {err}")),
@@ -803,10 +1619,26 @@ fn execute_script_inner(script: &str, input_json: Value) -> JsOutput {
         };
     }
 
-    let script_err = context
-        .eval(Source::from_bytes(script.as_bytes()))
-        .err()
-        .map(|e| e.to_string());
+    let mut script_err: Option<String> = None;
+    match context.eval(Source::from_bytes(script.as_bytes())) {
+        Ok(val) => {
+            if let Err(err) = context.run_jobs() {
+                script_err = Some(err.to_string());
+            } else if let Some(obj) = val.as_object()
+                && let Ok(promise) = JsPromise::from_object(obj.clone())
+                && let PromiseState::Rejected(reason) = promise.state()
+            {
+                let msg = reason
+                    .to_string(&mut context)
+                    .map(|s| s.to_std_string_escaped())
+                    .unwrap_or_else(|_| "Unhandled promise rejection".to_string());
+                script_err = Some(msg);
+            }
+        }
+        Err(err) => {
+            script_err = Some(err.to_string());
+        }
+    }
 
     let collect_code = match &script_err {
         Some(msg) => {
@@ -842,6 +1674,24 @@ pub fn run_before_script(
     param_values: &ParamValues,
     env: &[EnvVariable],
 ) -> BeforeScriptOutcome {
+    run_before_script_with_options(
+        script,
+        request,
+        params,
+        param_values,
+        env,
+        &ScriptExecOptions::default(),
+    )
+}
+
+pub fn run_before_script_with_options(
+    script: &str,
+    request: &RequestSpec,
+    params: &[TemplateParam],
+    param_values: &ParamValues,
+    env: &[EnvVariable],
+    options: &ScriptExecOptions,
+) -> BeforeScriptOutcome {
     if script.trim().is_empty() {
         return BeforeScriptOutcome {
             request: request.clone(),
@@ -854,13 +1704,16 @@ pub fn run_before_script(
     let initial_req = request_snapshot(request);
     let input = json!({
         "env": build_env_map(env),
+        "envName": options.env_name,
+        "eventName": "prerequest",
+        "requestName": options.request_name,
         "params": build_params_map(params, param_values),
         "locals": {},
         "request": initial_req,
         "response": Value::Null,
     });
 
-    let out = execute_script_inner(script, input);
+    let out = execute_script_inner(script, input, options);
     let next_request = match out.request {
         Some(snapshot) => apply_request_snapshot(request, &initial_req, snapshot),
         None => request.clone(),
@@ -888,6 +1741,29 @@ pub fn run_after_script(
     env: &[EnvVariable],
     initial_locals: &BTreeMap<String, String>,
 ) -> AfterScriptOutcome {
+    run_after_script_with_options(
+        script,
+        request,
+        response,
+        params,
+        param_values,
+        env,
+        initial_locals,
+        &ScriptExecOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_after_script_with_options(
+    script: &str,
+    request: &RequestSpec,
+    response: &HttpResponse,
+    params: &[TemplateParam],
+    param_values: &ParamValues,
+    env: &[EnvVariable],
+    initial_locals: &BTreeMap<String, String>,
+    options: &ScriptExecOptions,
+) -> AfterScriptOutcome {
     if script.trim().is_empty() {
         return AfterScriptOutcome {
             env_mutations: BTreeMap::new(),
@@ -905,6 +1781,9 @@ pub fn run_after_script(
         .collect();
     let input = json!({
         "env": build_env_map(env),
+        "envName": options.env_name,
+        "eventName": "test",
+        "requestName": options.request_name,
         "params": build_params_map(params, param_values),
         "locals": initial_locals,
         "request": request_snapshot(request),
@@ -918,7 +1797,7 @@ pub fn run_after_script(
         },
     });
 
-    let out = execute_script_inner(script, input);
+    let out = execute_script_inner(script, input, options);
     AfterScriptOutcome {
         env_mutations: out.env_mutations,
         report: ScriptExecutionReport {
@@ -1135,5 +2014,338 @@ mod tests {
         let req = RequestSpec::default();
         let out = run_before_script("function (broken", &req, &[], &ParamValues::new(), &[]);
         assert!(out.report.before_error.is_some());
+    }
+
+    #[test]
+    fn request_url_object_parses_and_mutates_template_and_full_urls() {
+        let req = RequestSpec {
+            method: HttpMethod::POST,
+            url: "{{baseUrl}}/api/v1/auth/token".into(),
+            query: vec![KeyValue {
+                key: "grant".into(),
+                value: "client".into(),
+                enabled: true,
+                description: None,
+            }],
+            ..Default::default()
+        };
+
+        let script = r#"
+            console.log(pm.request.url.getPath());
+            console.log(pm.request.url.getPathWithQuery());
+            console.log(pm.request.url.getHost());
+            console.log(pm.request.url.toString());
+            console.log(String(pm.request.url.getPath().endsWith("/auth/token")));
+            console.log(String(pm.request.url.includes("/auth/token")));
+            pm.request.url.query.add({ key: "scope", value: "hub" });
+        "#;
+
+        let out = run_before_script(script, &req, &[], &ParamValues::new(), &[]);
+        assert!(
+            out.report.before_error.is_none(),
+            "err: {:?}",
+            out.report.before_error
+        );
+        assert_eq!(out.report.logs[0].message, "/api/v1/auth/token");
+        assert_eq!(
+            out.report.logs[1].message,
+            "/api/v1/auth/token?grant=client"
+        );
+        assert_eq!(out.report.logs[2].message, "{{baseUrl}}");
+        assert_eq!(
+            out.report.logs[3].message,
+            "{{baseUrl}}/api/v1/auth/token?grant=client"
+        );
+        assert_eq!(out.report.logs[4].message, "true");
+        assert_eq!(out.report.logs[5].message, "true");
+        assert_eq!(out.request.url, "{{baseUrl}}/api/v1/auth/token");
+        assert_eq!(out.request.query.len(), 2);
+        assert_eq!(out.request.query[1].key, "scope");
+        assert_eq!(out.request.query[1].value, "hub");
+    }
+
+    #[test]
+    fn env_name_pm_info_and_base64_helpers_work() {
+        let req = RequestSpec {
+            url: "https://api.example.com:8443/v1/orders?page=2#top".into(),
+            ..Default::default()
+        };
+        let opts = ScriptExecOptions {
+            env_name: Some("Staging".into()),
+            request_name: Some("List Orders".into()),
+            ..Default::default()
+        };
+        let script = r#"
+            console.log(pm.environment.name);
+            console.log(pm.info.eventName, pm.info.requestName);
+            console.log(pm.request.url.protocol, pm.request.url.port, pm.request.url.hash);
+            console.log(atob(btoa("hello:world")));
+        "#;
+        let out =
+            run_before_script_with_options(script, &req, &[], &ParamValues::new(), &[], &opts);
+        assert!(out.report.before_error.is_none());
+        assert_eq!(out.report.logs[0].message, "Staging");
+        assert_eq!(out.report.logs[1].message, "prerequest List Orders");
+        assert_eq!(out.report.logs[2].message, "https 8443 top");
+        assert_eq!(out.report.logs[3].message, "hello:world");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blazex_hub_before_script_fetches_and_caches_jwt_via_send_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"accessToken":"jwt-live-123","expiresIn":1800}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            raw
+        });
+
+        let base_url = format!("http://{addr}");
+        let script = r#"
+// From collection "BlazeX Hub"
+(() => {
+const v = k => pm.variables.get(k);
+const save = (k, val) => (pm.environment.name ? pm.environment : pm.collectionVariables).set(k, val);
+
+pm.variables.set('today', new Date().toISOString().slice(0, 10));
+
+if (v('clientId')) pm.request.headers.upsert({ key: 'X-Client-Id', value: v('clientId') });
+
+const userToken = v('customerToken') || v('guestToken');
+if (userToken && v('sendUserToken') !== 'false' && !pm.request.headers.has('X-User-Authorization'))
+  pm.request.headers.upsert({ key: 'X-User-Authorization', value: 'Bearer ' + userToken });
+
+if (pm.request.url.getPath().endsWith('/auth/token')) return;
+if (v('hubToken') && Date.now() < Number(v('hubTokenExpiresAt') || 0) - 60000) return;
+if (!v('clientId') || !v('clientSecret')) {
+  console.warn('Hub token not fetched: set clientId and clientSecret in the environment.');
+  return;
+}
+pm.sendRequest({
+  url: v('baseUrl') + '/api/v1/auth/token',
+  method: 'POST',
+  header: { 'Content-Type': 'application/json', 'X-Client-Id': v('clientId') },
+  body: { mode: 'raw', raw: JSON.stringify({ clientId: v('clientId'), clientSecret: v('clientSecret') }) },
+}, (err, res) => {
+  if (err || res.code !== 200) { console.error('Hub token request failed', err || res.code + ' ' + res.text()); return; }
+  const body = res.json();
+  save('hubToken', body.accessToken);
+  save('hubTokenExpiresAt', String(Date.now() + (body.expiresIn || 3600) * 1000));
+});
+})();
+"#;
+
+        let env = vec![
+            EnvVariable {
+                key: "baseUrl".into(),
+                value: base_url.clone(),
+                enabled: true,
+                secret: None,
+            },
+            EnvVariable {
+                key: "clientId".into(),
+                value: "cid-42".into(),
+                enabled: true,
+                secret: None,
+            },
+            EnvVariable {
+                key: "clientSecret".into(),
+                value: "sec-99".into(),
+                enabled: true,
+                secret: None,
+            },
+            EnvVariable {
+                key: "customerToken".into(),
+                value: "cust-tok".into(),
+                enabled: true,
+                secret: None,
+            },
+        ];
+
+        // 1. Calling /auth/token itself returns early via pm.request.url.getPath().endsWith('/auth/token')
+        let auth_req = RequestSpec {
+            method: HttpMethod::POST,
+            url: "{{baseUrl}}/api/v1/auth/token".into(),
+            ..Default::default()
+        };
+        let opts = ScriptExecOptions {
+            env_name: Some("Dev".into()),
+            ..Default::default()
+        };
+        let early_out = tokio::task::spawn_blocking({
+            let env = env.clone();
+            let opts = opts.clone();
+            move || {
+                run_before_script_with_options(
+                    script,
+                    &auth_req,
+                    &[],
+                    &ParamValues::new(),
+                    &env,
+                    &opts,
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            early_out.report.before_error.is_none(),
+            "err: {:?}",
+            early_out.report.before_error
+        );
+        assert!(early_out.env_mutations.is_empty());
+        assert!(
+            early_out
+                .request
+                .headers
+                .iter()
+                .any(|h| h.key == "X-Client-Id" && h.value == "cid-42")
+        );
+        assert!(
+            early_out
+                .request
+                .headers
+                .iter()
+                .any(|h| h.key == "X-User-Authorization" && h.value == "Bearer cust-tok")
+        );
+        assert!(early_out.local_vars.contains_key("today"));
+
+        // 2. Calling a normal endpoint fetches the JWT via pm.sendRequest and caches it in env
+        let orders_req = RequestSpec {
+            method: HttpMethod::GET,
+            url: "{{baseUrl}}/api/v1/orders".into(),
+            ..Default::default()
+        };
+        let fetched_out = tokio::task::spawn_blocking({
+            let env = env.clone();
+            let opts = opts.clone();
+            move || {
+                run_before_script_with_options(
+                    script,
+                    &orders_req,
+                    &[],
+                    &ParamValues::new(),
+                    &env,
+                    &opts,
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            fetched_out.report.before_error.is_none(),
+            "err: {:?}",
+            fetched_out.report.before_error
+        );
+        assert_eq!(
+            fetched_out.env_mutations.get("hubToken"),
+            Some(&Some("jwt-live-123".into()))
+        );
+        assert!(fetched_out.env_mutations.contains_key("hubTokenExpiresAt"));
+
+        let raw_http = server.await.unwrap();
+        assert!(raw_http.starts_with("POST /api/v1/auth/token HTTP/1.1"));
+        assert!(
+            raw_http
+                .to_ascii_lowercase()
+                .contains("x-client-id: cid-42")
+        );
+        assert!(raw_http.contains(r#""clientId":"cid-42""#));
+        assert!(raw_http.contains(r#""clientSecret":"sec-99""#));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_request_supports_await_async_tests_and_callback_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"status":"healthy"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/health");
+        let async_script = format!(
+            r#"
+            pm.test("async sendRequest works", async () => {{
+                const res = await pm.sendRequest("{url}");
+                pm.expect(res.code).to.equal(200);
+                pm.expect(res.json().status).to.equal("healthy");
+                pm.environment.set("health", res.json().status);
+            }});
+            "#
+        );
+        let out = tokio::task::spawn_blocking(move || {
+            run_before_script(
+                &async_script,
+                &RequestSpec::default(),
+                &[],
+                &ParamValues::new(),
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+        assert!(out.report.before_error.is_none());
+        assert_eq!(out.report.tests.len(), 1);
+        assert!(
+            out.report.tests[0].passed,
+            "test err: {:?}",
+            out.report.tests[0].error
+        );
+        assert_eq!(
+            out.env_mutations.get("health"),
+            Some(&Some("healthy".into()))
+        );
+
+        let err_cb_script = format!(
+            r#"
+            pm.sendRequest("{url}", (err, res) => {{
+                throw new Error("boom in callback");
+            }});
+            "#
+        );
+        let err_out = tokio::task::spawn_blocking(move || {
+            run_before_script(
+                &err_cb_script,
+                &RequestSpec::default(),
+                &[],
+                &ParamValues::new(),
+                &[],
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            err_out
+                .report
+                .before_error
+                .as_deref()
+                .is_some_and(|e| e.contains("boom in callback")),
+            "expected callback error, got: {:?}",
+            err_out.report.before_error
+        );
     }
 }
