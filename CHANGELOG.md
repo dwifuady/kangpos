@@ -2,6 +2,21 @@
 
 All notable user-facing changes to KangPos are documented in this file.
 
+## [0.4.2] - 2026-12-21
+
+This release expands Postman script compatibility with `pm.sendRequest()` and a full `pm.request.url` object API, adds one-click toggles to bypass scripts without deleting them, and introduces context-aware autocomplete inside the script editors.
+
+### Added
+- **`pm.sendRequest()` Subrequests** — Execute HTTP calls directly from before-request and after-response scripts (e.g., fetching and caching auth JWTs) using either Postman `(err, res)` callbacks or `await`, supporting `raw`, `urlencoded`, `formdata`, and `graphql` bodies, headers/auth, console logging, cancellation, and a 20-request safety limit (#9).
+- **Enable / Disable Script Execution Toggles** — Temporarily skip scripts without removing their code using the **Scripts** / **Scripts off** button next to **Send** or the per-script **Enabled / Disabled** pill inside the **Scripts** toolbar; disabled states persist with tabs, templates, and folder sync and are respected by `kangpos-mcp` (#9).
+- **Script Editor Autocomplete** — Context-aware suggestions in both Before Request and After Response editors for the `pm.*` / `console.*` / `postman.*` APIs, active inputs and environment variables (with masked secrets, including local helper aliases like `v('...')` / `save('...')`), request/response headers, query keys, and live JSON response properties and nested paths from the last response (#9).
+- **Additional Postman Script Helpers** — Added `pm.environment.name`, `pm.info` (`eventName`, `requestName`, `iteration`, `iterationCount`), `btoa`/`atob`, `pm.request.addHeader()`/`removeHeader()`, `res.reason()`, and `async` `pm.test()` support (#9).
+
+### Fixed
+- **Postman `pm.request.url` Compatibility** — Upgraded `pm.request.url` from a plain string to a Postman-compatible `Url` object (`getPath()`, `getPathWithQuery()`, `getHost()`, `getQueryString()`, `getRemote()`, `update()`, `addQueryParams()`, `removeQueryParams()`, `query`, `protocol`, `host`, `port`, `path`, `hash`, `toString()`) for both full URLs and template-prefixed URLs like `{{baseUrl}}/api/v1/auth/token`, resolving `TypeError: not a callable function` errors in imported Postman scripts (#9).
+
+**Full Changelog**: https://github.com/dwifuady/kangpos/compare/v0.4.1...v0.4.2
+
 ## [0.4.1] - 2026-12-20
 
 This release brings Postman-compatible request scripting, cURL paste import, response inspection tools, per-space request history, a standalone MCP server (`kangpos-mcp`), and shell parity with Larik SQL Studio.

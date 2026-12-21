@@ -3911,7 +3911,7 @@ dependencies = [
 
 [[package]]
 name = "kangpos-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64 0.22.1",
  "boa_engine",
@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "kangpos-mcp"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "chrono",
  "kangpos-core",
@@ -3945,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "kangpos-ui"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
