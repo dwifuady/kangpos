@@ -39,9 +39,9 @@ use kangpos_core::scripts::{
 };
 use kangpos_core::storage::{
     CreateHistoryInput, CreateTabInput, CreateTemplateInput, DatabaseManager, Environment,
-    HistoryEntry, HistoryStatusFilter, Space, Tab, Template, TemplateFolder, TemplateOrderInput,
-    UpdateEnvironmentInput, UpdateSpaceInput, UpdateTabInput, UpdateTemplateInput,
-    normalize_folder_path,
+    HistoryEntry, HistoryStatusFilter, Space, SpaceCounts, Tab, Template, TemplateFolder,
+    TemplateOrderInput, UpdateEnvironmentInput, UpdateSpaceInput, UpdateTabInput,
+    UpdateTemplateInput, normalize_folder_path,
 };
 use kangpos_core::sync::{self, SyncManager};
 use kangpos_core::variables::{
@@ -109,6 +109,7 @@ use crate::theme::{
     ArcSpaceTheme, StudioPalette, apply_kangpos_theme, method_color, parse_hex_color,
 };
 use crate::update_banner::{UpdateState, new_update_state, render_update_banner};
+use crate::workspaces_page::render_manage_workspaces_page;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
 
@@ -165,12 +166,12 @@ struct DraggedSpace {
     accent: Hsla,
 }
 
-struct DragGhostView {
-    label: SharedString,
-    accent: Hsla,
-    bg: Hsla,
-    border: Hsla,
-    text: Hsla,
+pub(crate) struct DragGhostView {
+    pub(crate) label: SharedString,
+    pub(crate) accent: Hsla,
+    pub(crate) bg: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) text: Hsla,
 }
 
 impl Render for DragGhostView {
@@ -306,6 +307,8 @@ pub struct KangPosView {
     pub import_modal: Option<ImportModalState>,
     pub settings_page: Option<SettingsPageState>,
     pub history_page: Option<HistoryPageState>,
+    managing_workspaces: bool,
+    workspace_counts: HashMap<String, SpaceCounts>,
 
     // Inline tab rename
     renaming_tab_id: Option<String>,
@@ -436,6 +439,7 @@ impl KangPosView {
             .map(str::to_string);
         let active_space_id = last_space
             .filter(|id| spaces.iter().any(|s| s.id == *id))
+            .or_else(|| spaces.iter().find(|s| !s.is_hidden).map(|s| s.id.clone()))
             .unwrap_or_else(|| spaces[0].id.clone());
 
         let environments = db.list_environments(&active_space_id).unwrap_or_default();
@@ -738,6 +742,8 @@ impl KangPosView {
             import_modal: None,
             settings_page: None,
             history_page: None,
+            managing_workspaces: false,
+            workspace_counts: HashMap::new(),
             renaming_tab_id: None,
             rename_tab_input,
             _rename_tab_sub,
@@ -751,6 +757,7 @@ impl KangPosView {
             last_db_data_version: initial_db_data_version,
             _bounds_sub,
         };
+        view.ensure_active_space_in_footer_window();
         view.rebuild_template_rows(cx);
         view.recompute_response_tools(Some(window), cx);
         view.sync_pdf_viewer(cx);
@@ -816,6 +823,9 @@ impl KangPosView {
                         this.reload_active_space_data(cx);
                         if this.history_page.is_some() {
                             this.refresh_history_entries(cx);
+                        }
+                        if this.managing_workspaces {
+                            this.workspace_counts = this.db.space_counts().unwrap_or_default();
                         }
                     });
                     if res.is_err() {
@@ -1574,6 +1584,7 @@ impl KangPosView {
             self.tabs.push(tab);
         }
         let next_tab_id = self.tabs.first().map(|t| t.id.clone());
+        self.ensure_active_space_in_footer_window();
         self.select_tab_internal(next_tab_id, window, cx);
         self.rebuild_template_rows(cx);
     }
@@ -1764,7 +1775,32 @@ impl KangPosView {
         cx.notify();
     }
 
-    fn reorder_space(&mut self, dragged_id: &str, target_id: &str, cx: &mut Context<Self>) {
+    fn visible_spaces(&self) -> Vec<&Space> {
+        self.spaces
+            .iter()
+            .filter(|s| !s.is_hidden || s.id == self.active_space_id)
+            .collect()
+    }
+
+    fn ensure_active_space_in_footer_window(&mut self) {
+        let visible_ids: Vec<&str> = self
+            .spaces
+            .iter()
+            .filter(|s| !s.is_hidden || s.id == self.active_space_id)
+            .map(|s| s.id.as_str())
+            .collect();
+        if let Some(idx) = visible_ids
+            .iter()
+            .position(|id| *id == self.active_space_id)
+        {
+            ensure_index_in_footer_window(visible_ids.len(), idx, &mut self.footer_space_offset);
+        } else {
+            let (start, _) = footer_space_window(visible_ids.len(), self.footer_space_offset);
+            self.footer_space_offset = start;
+        }
+    }
+
+    pub fn reorder_space(&mut self, dragged_id: &str, target_id: &str, cx: &mut Context<Self>) {
         if dragged_id == target_id {
             return;
         }
@@ -1779,6 +1815,66 @@ impl KangPosView {
         ids.insert(to, moved);
         let _ = self.db.reorder_spaces(&ids);
         self.spaces = self.db.list_spaces().unwrap_or_default();
+        self.ensure_active_space_in_footer_window();
+        cx.notify();
+    }
+
+    pub fn move_space(&mut self, space_id: String, delta: isize, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = self.spaces.iter().map(|s| s.id.clone()).collect();
+        let Some(pos) = ids.iter().position(|id| id == &space_id) else {
+            return;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= ids.len() as isize {
+            return;
+        }
+        ids.swap(pos, target as usize);
+        let _ = self.db.reorder_spaces(&ids);
+        self.spaces = self.db.list_spaces().unwrap_or_default();
+        self.ensure_active_space_in_footer_window();
+        cx.notify();
+    }
+
+    pub fn toggle_hide_space(&mut self, space_id: String, cx: &mut Context<Self>) {
+        let Some(cur) = self
+            .spaces
+            .iter()
+            .find(|s| s.id == space_id)
+            .map(|s| s.is_hidden)
+        else {
+            return;
+        };
+        let _ = self.db.update_space(
+            &space_id,
+            UpdateSpaceInput {
+                is_hidden: Some(!cur),
+                ..Default::default()
+            },
+        );
+        self.spaces = self.db.list_spaces().unwrap_or_default();
+        self.ensure_active_space_in_footer_window();
+        cx.notify();
+    }
+
+    pub fn open_manage_workspaces(&mut self, cx: &mut Context<Self>) {
+        self.persist_active_tab();
+        self.workspace_dropdown_open = false;
+        self.env_dropdown_open = false;
+        self.renaming_tab_id = None;
+        self.settings_page = None;
+        self.history_page = None;
+        self.spaces = self.db.list_spaces().unwrap_or_default();
+        self.workspace_counts = self.db.space_counts().unwrap_or_default();
+        self.managing_workspaces = true;
+        cx.notify();
+    }
+
+    pub fn close_manage_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.managing_workspaces {
+            return;
+        }
+        self.managing_workspaces = false;
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -1808,6 +1904,7 @@ impl KangPosView {
         !self.rail_open
             && self.settings_page.is_none()
             && self.history_page.is_none()
+            && !self.managing_workspaces
             && !self.palette_open
             && self.env_modal.is_none()
             && self.space_modal.is_none()
@@ -1912,21 +2009,25 @@ impl KangPosView {
     }
 
     fn cycle_space(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces.len() < 2 {
+        let visible_ids: Vec<String> = self
+            .visible_spaces()
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect();
+        if visible_ids.len() < 2 {
             return;
         }
-        let current = self
-            .spaces
+        let current = visible_ids
             .iter()
-            .position(|s| s.id == self.active_space_id)
+            .position(|id| id == &self.active_space_id)
             .unwrap_or(0);
-        let len = self.spaces.len() as isize;
+        let len = visible_ids.len() as isize;
         let next = (current as isize + dir).rem_euclid(len) as usize;
         if next == current {
             return;
         }
-        ensure_index_in_footer_window(self.spaces.len(), next, &mut self.footer_space_offset);
-        let target_id = self.spaces[next].id.clone();
+        ensure_index_in_footer_window(visible_ids.len(), next, &mut self.footer_space_offset);
+        let target_id = visible_ids[next].clone();
         self.switch_space(target_id, window, cx);
     }
 
@@ -4262,7 +4363,16 @@ impl KangPosView {
     }
 
     pub fn open_edit_space_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.active_space().cloned() else {
+        self.open_edit_space_modal_for(self.active_space_id.clone(), window, cx);
+    }
+
+    pub fn open_edit_space_modal_for(
+        &mut self,
+        space_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.iter().find(|s| s.id == space_id).cloned() else {
             return;
         };
         self.workspace_dropdown_open = false;
@@ -4306,7 +4416,7 @@ impl KangPosView {
                         name: Some(name),
                         color: Some(modal.color),
                         icon: Some(modal.icon),
-                        active_environment_id: None,
+                        ..Default::default()
                     },
                 )?;
                 if let Some(dir) = &updated.sync_dir {
@@ -4315,6 +4425,9 @@ impl KangPosView {
                 Ok::<_, kangpos_core::storage::StorageError>(updated)
             });
             self.spaces = self.db.list_spaces().unwrap_or_default();
+            if self.managing_workspaces {
+                self.workspace_counts = self.db.space_counts().unwrap_or_default();
+            }
             self.set_notice("Space updated", cx);
         } else if let Ok(created) = self.db.create_space(&name, Some(&modal.color)) {
             if modal.icon.is_some() {
@@ -4327,6 +4440,9 @@ impl KangPosView {
                 );
             }
             self.spaces = self.db.list_spaces().unwrap_or_default();
+            if self.managing_workspaces {
+                self.workspace_counts = self.db.space_counts().unwrap_or_default();
+            }
             self.switch_space(created.id, window, cx);
         }
         self.restore_focus(window, cx);
@@ -4342,11 +4458,26 @@ impl KangPosView {
         if self.spaces.len() <= 1 {
             return;
         }
+        let deleted_was_active = space_id == self.active_space_id;
         self.sync_manager.stop(&space_id);
         let _ = self.db.delete_space(&space_id);
         self.spaces = self.db.list_spaces().unwrap_or_default();
-        if let Some(next) = self.spaces.first().cloned() {
-            self.switch_space(next.id, window, cx);
+        if self.managing_workspaces {
+            self.workspace_counts = self.db.space_counts().unwrap_or_default();
+        }
+        if deleted_was_active {
+            let next = self
+                .spaces
+                .iter()
+                .find(|s| !s.is_hidden)
+                .or_else(|| self.spaces.first())
+                .cloned();
+            if let Some(next) = next {
+                self.switch_space(next.id, window, cx);
+            }
+        } else {
+            self.ensure_active_space_in_footer_window();
+            cx.notify();
         }
     }
 
@@ -4357,7 +4488,11 @@ impl KangPosView {
             multiple: false,
             prompt: Some("Choose folder to sync this space to".into()),
         });
-        let space_id = self.active_space_id.clone();
+        let space_id = self
+            .space_modal
+            .as_ref()
+            .and_then(|m| m.space_id.clone())
+            .unwrap_or_else(|| self.active_space_id.clone());
         let window_handle = window.window_handle();
         cx.spawn(async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -4425,7 +4560,11 @@ impl KangPosView {
     }
 
     pub fn unlink_space_folder(&mut self, cx: &mut Context<Self>) {
-        let space_id = self.active_space_id.clone();
+        let space_id = self
+            .space_modal
+            .as_ref()
+            .and_then(|m| m.space_id.clone())
+            .unwrap_or_else(|| self.active_space_id.clone());
         self.sync_manager.stop(&space_id);
         let db = Arc::clone(&self.db);
         if self
@@ -4442,10 +4581,21 @@ impl KangPosView {
     }
 
     pub fn reload_space_sync(&mut self, cx: &mut Context<Self>) {
-        let space_id = self.active_space_id.clone();
+        let space_id = self
+            .space_modal
+            .as_ref()
+            .and_then(|m| m.space_id.clone())
+            .unwrap_or_else(|| self.active_space_id.clone());
         match self.sync_manager.start(&space_id) {
             Ok(_) => {
-                self.reload_active_space_data(cx);
+                if space_id == self.active_space_id {
+                    self.reload_active_space_data(cx);
+                } else {
+                    self.spaces = self.db.list_spaces().unwrap_or_default();
+                }
+                if self.managing_workspaces {
+                    self.workspace_counts = self.db.space_counts().unwrap_or_default();
+                }
                 self.set_notice("Reloaded templates & environments from disk", cx);
             }
             Err(e) => self.set_notice(e.to_string(), cx),
@@ -4642,8 +4792,8 @@ impl KangPosView {
                 })
                 .collect(),
             spaces: self
-                .spaces
-                .iter()
+                .visible_spaces()
+                .into_iter()
                 .map(|s| PaletteSpaceSummary {
                     id: s.id.clone(),
                     name: s.name.clone(),
@@ -4678,6 +4828,16 @@ impl KangPosView {
     ) {
         self.palette_open = false;
         self.restore_focus(window, cx);
+        if !matches!(
+            action,
+            PaletteAction::ManageWorkspaces
+                | PaletteAction::OpenHistory
+                | PaletteAction::OpenSettings
+                | PaletteAction::CheckForUpdates
+                | PaletteAction::SetTheme(_)
+        ) {
+            self.managing_workspaces = false;
+        }
         match action {
             PaletteAction::NewBlankTab => self.open_blank_tab(window, cx),
             PaletteAction::NewTabFromTemplate(id) => {
@@ -4698,6 +4858,7 @@ impl KangPosView {
             PaletteAction::ImportFile => self.trigger_import_dialog(window, cx),
             PaletteAction::CreateSpace => self.open_new_space_modal(window, cx),
             PaletteAction::EditSpace => self.open_edit_space_modal(window, cx),
+            PaletteAction::ManageWorkspaces => self.open_manage_workspaces(cx),
             PaletteAction::OpenHistory => self.open_history_page(window, cx),
             PaletteAction::OpenSettings => self.open_settings_page(cx),
             PaletteAction::CheckForUpdates => self.check_for_updates_now(cx),
@@ -4709,6 +4870,7 @@ impl KangPosView {
 
     pub fn open_history_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_page = None;
+        self.managing_workspaces = false;
         let search_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Filter by URL, method, template…"));
         let _search_sub = cx.subscribe(&search_input, |this, entity, event: &InputEvent, cx| {
@@ -4846,6 +5008,7 @@ impl KangPosView {
 
     pub fn open_settings_page(&mut self, cx: &mut Context<Self>) {
         self.history_page = None;
+        self.managing_workspaces = false;
         self.settings_page = Some(SettingsPageState::default());
         cx.notify();
     }
@@ -4917,10 +5080,11 @@ impl KangPosView {
 
         let is_macos = cfg!(target_os = "macos");
         let is_linux = cfg!(target_os = "linux");
+        let visible_spaces = self.visible_spaces();
         let (footer_start, footer_end) =
-            footer_space_window(self.spaces.len(), self.footer_space_offset);
+            footer_space_window(visible_spaces.len(), self.footer_space_offset);
         let can_page_left = footer_start > 0;
-        let can_page_right = footer_end < self.spaces.len();
+        let can_page_right = footer_end < visible_spaces.len();
 
         let space_rail_anim = if self.space_switch_gen > 0 {
             let mv = sample_oneshot(
@@ -5379,88 +5543,98 @@ impl KangPosView {
                                     ),
                             )
                         })
-                        .children(self.spaces[footer_start..footer_end].iter().map(|space| {
-                            let is_active = space.id == self.active_space_id;
-                            let sid = space.id.clone();
-                            let sid_over = space.id.clone();
-                            let sid_drop = space.id.clone();
-                            let dot_color = parse_hex_color(
-                                space.color.as_deref().unwrap_or(DEFAULT_SPACE_COLOR),
-                            );
-                            let initial = workspace_monogram(&space.name);
-                            let custom_icon = workspace_icon_name(space.icon.as_deref());
-                            let fg = if is_active {
-                                arc.chrome_text
-                            } else {
-                                arc.chrome_text_muted
-                            };
-                            let payload = DraggedSpace {
-                                space_id: space.id.clone(),
-                                name: SharedString::from(space.name.clone()),
-                                accent: dot_color,
-                            };
-
-                            div()
-                                .id(SharedString::from(format!("space-chip-{}", space.id)))
-                                .relative()
-                                .size(px(28.0))
-                                .rounded(px(8.0))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.5))
-                                .when(is_active, |el| {
-                                    el.bg(arc.dock_active_bg)
-                                        .border_1()
-                                        .border_color(arc.tab_active_border)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(arc.chrome_text)
-                                })
-                                .when(!is_active, |el| {
-                                    el.text_color(arc.chrome_text_muted).hover(|s| {
-                                        s.bg(arc.dock_hover_bg).text_color(arc.chrome_text)
-                                    })
-                                })
-                                .on_drag(payload, move |dragged, _, _, cx| {
-                                    cx.new(|_| DragGhostView {
-                                        label: dragged.name.clone(),
-                                        accent: dragged.accent,
-                                        bg: palette.modal_bg,
-                                        border: palette.card_border,
-                                        text: palette.text_primary,
-                                    })
-                                })
-                                .drag_over::<DraggedSpace>(move |style, dragged, _, _| {
-                                    if dragged.space_id != sid_over {
-                                        style.border_l_2().border_color(dot_color)
+                        .children(
+                            visible_spaces[footer_start..footer_end]
+                                .iter()
+                                .map(|space| {
+                                    let is_active = space.id == self.active_space_id;
+                                    let sid = space.id.clone();
+                                    let sid_over = space.id.clone();
+                                    let sid_drop = space.id.clone();
+                                    let dot_color = parse_hex_color(
+                                        space.color.as_deref().unwrap_or(DEFAULT_SPACE_COLOR),
+                                    );
+                                    let initial = workspace_monogram(&space.name);
+                                    let custom_icon = workspace_icon_name(space.icon.as_deref());
+                                    let fg = if is_active {
+                                        arc.chrome_text
                                     } else {
-                                        style
-                                    }
-                                })
-                                .on_drop(cx.listener(move |this, dragged: &DraggedSpace, _, cx| {
-                                    this.reorder_space(&dragged.space_id, &sid_drop, cx);
-                                }))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.switch_space(sid.clone(), window, cx);
-                                }))
-                                .child(match custom_icon {
-                                    Some(icon) => Icon::new(icon)
-                                        .size(px(13.0))
-                                        .text_color(fg)
-                                        .into_any_element(),
-                                    None => initial.into_any_element(),
-                                })
-                                .child(
+                                        arc.chrome_text_muted
+                                    };
+                                    let payload = DraggedSpace {
+                                        space_id: space.id.clone(),
+                                        name: SharedString::from(space.name.clone()),
+                                        accent: dot_color,
+                                    };
+
                                     div()
-                                        .absolute()
-                                        .bottom(px(2.0))
-                                        .size(px(4.0))
-                                        .rounded_full()
-                                        .bg(dot_color)
-                                        .opacity(if is_active { 1.0 } else { 0.6 }),
-                                )
-                        }))
+                                        .id(SharedString::from(format!("space-chip-{}", space.id)))
+                                        .relative()
+                                        .size(px(28.0))
+                                        .rounded(px(8.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .when(is_active, |el| {
+                                            el.bg(arc.dock_active_bg)
+                                                .border_1()
+                                                .border_color(arc.tab_active_border)
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(arc.chrome_text)
+                                        })
+                                        .when(!is_active, |el| {
+                                            el.text_color(arc.chrome_text_muted).hover(|s| {
+                                                s.bg(arc.dock_hover_bg).text_color(arc.chrome_text)
+                                            })
+                                        })
+                                        .on_drag(payload, move |dragged, _, _, cx| {
+                                            cx.new(|_| DragGhostView {
+                                                label: dragged.name.clone(),
+                                                accent: dragged.accent,
+                                                bg: palette.modal_bg,
+                                                border: palette.card_border,
+                                                text: palette.text_primary,
+                                            })
+                                        })
+                                        .drag_over::<DraggedSpace>(move |style, dragged, _, _| {
+                                            if dragged.space_id != sid_over {
+                                                style.border_l_2().border_color(dot_color)
+                                            } else {
+                                                style
+                                            }
+                                        })
+                                        .on_drop(cx.listener(
+                                            move |this, dragged: &DraggedSpace, _, cx| {
+                                                this.reorder_space(
+                                                    &dragged.space_id,
+                                                    &sid_drop,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.switch_space(sid.clone(), window, cx);
+                                        }))
+                                        .child(match custom_icon {
+                                            Some(icon) => Icon::new(icon)
+                                                .size(px(13.0))
+                                                .text_color(fg)
+                                                .into_any_element(),
+                                            None => initial.into_any_element(),
+                                        })
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .bottom(px(2.0))
+                                                .size(px(4.0))
+                                                .rounded_full()
+                                                .bg(dot_color)
+                                                .opacity(if is_active { 1.0 } else { 0.6 }),
+                                        )
+                                }),
+                        )
                         .when(can_page_right, |el| {
                             el.child(
                                 div()
@@ -6217,7 +6391,7 @@ impl KangPosView {
                 this.workspace_dropdown_open = false;
                 cx.notify();
             }))
-            .children(self.spaces.iter().map(|s| {
+            .children(self.visible_spaces().into_iter().map(|s| {
                 let active = s.id == self.active_space_id;
                 let sid = s.id.clone();
                 let color = parse_hex_color(s.color.as_deref().unwrap_or(DEFAULT_SPACE_COLOR));
@@ -6283,6 +6457,31 @@ impl KangPosView {
                             .text_xs()
                             .text_color(palette.text_primary)
                             .child("Space Settings & Sync…"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("ws-flyout-manage")
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.subtle_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_manage_workspaces(cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .size(px(12.5))
+                            .text_color(palette.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .child("Manage workspaces…"),
                     ),
             )
             .child(
@@ -6480,7 +6679,6 @@ impl Render for KangPosView {
         } else {
             None
         };
-        let active_sync_status = self.sync_manager.status(&self.active_space_id);
 
         div()
             .id("kangpos-root")
@@ -6545,9 +6743,14 @@ impl Render for KangPosView {
                 this.open_command_palette(PaletteMode::Commands, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SendRequestAction, _, cx| {
-                this.send_active_request(cx);
+                if !this.managing_workspaces {
+                    this.send_active_request(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SaveOrUpdateTemplate, window, cx| {
+                if this.managing_workspaces {
+                    return;
+                }
                 if this.active_tab().is_some_and(|t| t.template_id.is_some()) {
                     this.update_linked_template_from_tab(cx);
                 } else {
@@ -6555,15 +6758,21 @@ impl Render for KangPosView {
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseActiveTab, window, cx| {
-                if let Some(id) = this.active_tab_id.clone() {
+                if !this.managing_workspaces
+                    && let Some(id) = this.active_tab_id.clone()
+                {
                     this.close_tab(&id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleTemplatesPane, _, cx| {
-                this.toggle_templates_pane(cx);
+                if !this.managing_workspaces {
+                    this.toggle_templates_pane(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleLeftRail, _, cx| {
-                this.toggle_rail(cx);
+                if !this.managing_workspaces {
+                    this.toggle_rail(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenSettingsAction, _, cx| {
                 this.open_settings_page(cx);
@@ -6573,11 +6782,14 @@ impl Render for KangPosView {
             }))
             .on_action(
                 cx.listener(|this, _: &FocusResponseSearchAction, window, cx| {
-                    this.open_response_search_bar(window, cx);
+                    if !this.managing_workspaces {
+                        this.open_response_search_bar(window, cx);
+                    }
                 }),
             )
             .on_action(cx.listener(|this, _: &NextTabAction, window, cx| {
-                if this.tabs.len() > 1
+                if !this.managing_workspaces
+                    && this.tabs.len() > 1
                     && let Some(idx) = this
                         .active_tab_id
                         .as_deref()
@@ -6588,7 +6800,8 @@ impl Render for KangPosView {
                 }
             }))
             .on_action(cx.listener(|this, _: &PrevTabAction, window, cx| {
-                if this.tabs.len() > 1
+                if !this.managing_workspaces
+                    && this.tabs.len() > 1
                     && let Some(idx) = this
                         .active_tab_id
                         .as_deref()
@@ -6629,6 +6842,8 @@ impl Render for KangPosView {
                     this.renaming_tab_id = None;
                     this.restore_focus(window, cx);
                     cx.notify();
+                } else if this.managing_workspaces {
+                    this.close_manage_workspaces(window, cx);
                 } else if this.settings_page.is_some() {
                     this.close_settings_page(window, cx);
                 } else if this.history_page.is_some() {
@@ -6642,6 +6857,32 @@ impl Render for KangPosView {
             .flex()
             .flex_row()
             .overflow_hidden()
+            .when(self.managing_workspaces, |el| {
+                let entity_back = cx.entity().downgrade();
+                let content = render_manage_workspaces_page(
+                    &self.spaces,
+                    &self.active_space_id,
+                    &self.workspace_counts,
+                    palette,
+                    cx,
+                )
+                .into_any_element();
+                el.child(render_subpage_frame(
+                    "manage-ws",
+                    &self.app_icon,
+                    "Workspaces",
+                    arc,
+                    palette,
+                    content,
+                    window,
+                    cx,
+                    move |_, window, cx| {
+                        let _ = entity_back.update(cx, |this, cx| {
+                            this.close_manage_workspaces(window, cx);
+                        });
+                    },
+                ))
+            })
             .when_some(self.settings_page.as_ref(), |el, page| {
                 let entity_back = cx.entity().downgrade();
                 let content = render_settings_page(
@@ -6700,7 +6941,9 @@ impl Render for KangPosView {
                 ))
             })
             .when(
-                self.settings_page.is_none() && self.history_page.is_none(),
+                self.settings_page.is_none()
+                    && self.history_page.is_none()
+                    && !self.managing_workspaces,
                 |el| {
                     let peek_render = if self.can_peek_rail() || self.rail_peek.is_visible() {
                         self.rail_peek
@@ -6927,9 +7170,13 @@ impl Render for KangPosView {
                 ))
             })
             .when_some(self.space_modal.as_ref(), |el, modal| {
+                let modal_sync_status = modal
+                    .space_id
+                    .as_deref()
+                    .and_then(|id| self.sync_manager.status(id));
                 el.child(render_space_modal(
                     modal,
-                    active_sync_status.as_ref(),
+                    modal_sync_status.as_ref(),
                     arc,
                     palette,
                     cx,

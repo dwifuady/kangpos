@@ -1,7 +1,7 @@
 // Local SQLite persistence: spaces, environments, templates, template folders,
 // tabs, and app state. Compatible with existing KangPos databases.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use parking_lot::Mutex;
@@ -52,9 +52,17 @@ pub struct Space {
     pub active_environment_id: Option<String>,
     /// Folder this space's templates and environments are synced to, if linked.
     pub sync_dir: Option<String>,
+    #[serde(default)]
+    pub is_hidden: bool,
     pub sort_order: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpaceCounts {
+    pub templates: usize,
+    pub environments: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +140,7 @@ pub struct UpdateSpaceInput {
     /// `Some(None)` clears the active environment.
     #[serde(default, with = "double_option")]
     pub active_environment_id: Option<Option<String>>,
+    pub is_hidden: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -481,6 +490,7 @@ impl DatabaseManager {
         )?;
         add_column_if_missing(&conn, "spaces", "sync_dir", "TEXT")?;
         add_column_if_missing(&conn, "spaces", "icon", "TEXT")?;
+        add_column_if_missing(&conn, "spaces", "is_hidden", "INTEGER NOT NULL DEFAULT 0")?;
         add_column_if_missing(&conn, "templates", "file_path", "TEXT")?;
         add_column_if_missing(
             &conn,
@@ -506,6 +516,7 @@ impl DatabaseManager {
             icon: row.get("icon")?,
             active_environment_id: row.get("active_environment_id")?,
             sync_dir: row.get("sync_dir")?,
+            is_hidden: row.get::<_, i64>("is_hidden").unwrap_or(0) != 0,
             sort_order: row.get("sort_order")?,
             created_at: row.get("created_at")?,
             updated_at: row.get("updated_at")?,
@@ -574,12 +585,49 @@ impl DatabaseManager {
                     params![env, id],
                 )?;
             }
+            if let Some(is_hidden) = input.is_hidden {
+                conn.execute(
+                    "UPDATE spaces SET is_hidden = ?1 WHERE id = ?2",
+                    params![i64::from(is_hidden), id],
+                )?;
+            }
             conn.execute(
                 "UPDATE spaces SET updated_at = datetime('now') WHERE id = ?1",
                 [id],
             )?;
         }
         self.get_space(id)
+    }
+
+    pub fn space_counts(&self) -> StorageResult<HashMap<String, SpaceCounts>> {
+        let conn = self.connection.lock();
+        let mut counts: HashMap<String, SpaceCounts> = HashMap::new();
+
+        {
+            let mut stmt =
+                conn.prepare("SELECT space_id, COUNT(*) FROM templates GROUP BY space_id")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (space_id, n) = row?;
+                counts.entry(space_id).or_default().templates = n.max(0) as usize;
+            }
+        }
+
+        {
+            let mut stmt =
+                conn.prepare("SELECT space_id, COUNT(*) FROM environments GROUP BY space_id")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (space_id, n) = row?;
+                counts.entry(space_id).or_default().environments = n.max(0) as usize;
+            }
+        }
+
+        Ok(counts)
     }
 
     pub fn reorder_spaces(&self, ids: &[String]) -> StorageResult<()> {
@@ -1737,5 +1785,52 @@ mod tests {
         drop(db_a);
         drop(db_b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_visibility_reorder_and_counts() {
+        let db = DatabaseManager::in_memory().unwrap();
+        let a = db.create_space("Alpha", Some("#6366F1")).unwrap();
+        let b = db.create_space("Beta", Some("#10B981")).unwrap();
+        assert!(!a.is_hidden);
+        assert!(!b.is_hidden);
+
+        let hidden_b = db
+            .update_space(
+                &b.id,
+                UpdateSpaceInput {
+                    is_hidden: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(hidden_b.is_hidden);
+
+        db.reorder_spaces(&[b.id.clone(), a.id.clone()]).unwrap();
+        let spaces = db.list_spaces().unwrap();
+        assert_eq!(spaces[0].id, b.id);
+        assert!(spaces[0].is_hidden);
+        assert_eq!(spaces[1].id, a.id);
+        assert!(!spaces[1].is_hidden);
+
+        db.create_environment(&a.id, "Dev", &json!([])).unwrap();
+        db.create_templates(vec![CreateTemplateInput {
+            space_id: a.id.clone(),
+            name: "Health".into(),
+            folder: String::new(),
+            request: json!({"method": "GET", "url": "https://example.com"}),
+            is_pinned: false,
+        }])
+        .unwrap();
+
+        let counts = db.space_counts().unwrap();
+        assert_eq!(
+            counts.get(&a.id).copied(),
+            Some(SpaceCounts {
+                templates: 1,
+                environments: 1,
+            })
+        );
+        assert_eq!(counts.get(&b.id), None);
     }
 }
