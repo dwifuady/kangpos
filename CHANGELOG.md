@@ -2,6 +2,20 @@
 
 All notable user-facing changes to KangPos are documented in this file.
 
+## [0.4.3] - 2026-12-23
+
+This release adds a dedicated **Workspaces** management page matching Larik SQL Studio, making it easy to organize, reorder, and hide or show spaces from one place.
+
+### Added
+- **Manage Workspaces Page** — Open **Workspaces** from the workspace dropdown menu (**Manage workspaces…**) or the Command Palette (`Ctrl+K` → **Manage Workspaces**) to view all spaces with their template and environment counts, folder sync path, and `OPEN` / `HIDDEN` status badges; press `Esc` or use the back button to return.
+- **Drag-and-Drop & Arrow Reordering** — Reorder spaces by dragging rows or clicking the up/down chevron buttons; the updated order applies immediately across the workspace switcher and sidebar footer while preserving the position of hidden spaces.
+- **Show & Hide Spaces** — Toggle visibility per space with **Hide** / **Show** (persisted in SQLite). Hidden spaces stay out of the sidebar footer, workspace dropdown, space-swipe cycling, and Command Palette; hiding the currently open space keeps it open until you switch away.
+
+### Changed
+- **Per-Space Settings & Sync Editing** — Clicking **Edit** on any space in **Manage Workspaces** now opens Space Settings, Folder Sync link/unlink/reload, and confirmed deletion for that specific space even when it is not currently active.
+
+**Full Changelog**: https://github.com/dwifuady/kangpos/compare/v0.4.2...v0.4.3
+
 ## [0.4.2] - 2026-12-21
 
 This release expands Postman script compatibility with `pm.sendRequest()` and a full `pm.request.url` object API, adds one-click toggles to bypass scripts without deleting them, and introduces context-aware autocomplete inside the script editors.
