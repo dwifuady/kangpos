@@ -676,6 +676,7 @@ fn render_response_content(
                                 Editor::new(response_editor)
                                     .appearance(false)
                                     .bordered(false)
+                                    .readonly(true)
                                     .h_full(),
                             )
                             .into_any_element()
@@ -740,7 +741,7 @@ fn render_filter_search_bar(
     cx: &mut Context<KangPosView>,
 ) -> AnyElement {
     let show_search = tools.body_view_mode == ResponseBodyViewMode::Code;
-    let search_label = if tools.search_query.trim().is_empty() {
+    let search_label = if tools.search_query.is_empty() {
         None
     } else if tools.search_match_count == 0 {
         Some("No matches".to_string())
@@ -891,8 +892,8 @@ fn render_filter_search_bar(
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.subtle_hover))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.step_response_search_match(-1, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_response_search_match(-1, cx);
                                     }))
                                     .child(
                                         Icon::new(IconName::ChevronUp)
@@ -910,8 +911,8 @@ fn render_filter_search_bar(
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.subtle_hover))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.step_response_search_match(1, window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_response_search_match(1, cx);
                                     }))
                                     .child(
                                         Icon::new(IconName::ChevronDown)

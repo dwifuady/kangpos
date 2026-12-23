@@ -30,8 +30,8 @@ use kangpos_core::request::{
     url_without_query,
 };
 use kangpos_core::response_tools::{
-    JsonTable, ResponseDiff, byte_offset_to_position, diff_lines, evaluate_json_path,
-    extract_json_table, find_text_matches, normalize_body_for_diff,
+    JsonTable, ResponseDiff, diff_lines, evaluate_json_path, extract_json_table,
+    normalize_body_for_diff,
 };
 use kangpos_core::scripts::{
     ScriptExecOptions, ScriptExecutionReport, run_after_script_with_options,
@@ -259,7 +259,7 @@ pub struct KangPosView {
     response_search_input: Entity<InputState>,
     _response_search_sub: Subscription,
     response_search_query: String,
-    response_search_matches: Vec<(usize, usize)>,
+    response_search_match_count: usize,
     response_search_index: usize,
     response_parsed_json: Option<serde_json::Value>,
     response_table: Option<JsonTable>,
@@ -535,9 +535,11 @@ impl KangPosView {
             .map(|b| pretty_format_json(b).unwrap_or_else(|| b.to_string()))
             .unwrap_or_default();
         let response_editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut ed = EditorState::new(window, cx)
                 .language("json")
-                .default_value(initial_resp_text.clone())
+                .default_value(initial_resp_text.clone());
+            ed.set_readonly(true, cx);
+            ed
         });
         let response_json_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("JSONPath filter, e.g. $.data[*].name")
@@ -555,17 +557,16 @@ impl KangPosView {
         );
         let response_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in response…"));
-        let _response_search_sub = cx.subscribe_in(
+        let _response_search_sub = cx.subscribe(
             &response_search_input,
-            window,
-            |this, entity, event: &InputEvent, window, cx| match event {
+            |this, entity, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     this.response_search_query = entity.read(cx).value().to_string();
-                    this.refresh_response_search_matches(true, Some(window), cx);
+                    this.refresh_response_search_matches(true, cx);
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     let delta = if *shift { -1 } else { 1 };
-                    this.step_response_search_match(delta, window, cx);
+                    this.step_response_search_match(delta, cx);
                 }
                 _ => {}
             },
@@ -698,7 +699,7 @@ impl KangPosView {
             response_search_input,
             _response_search_sub,
             response_search_query: String::new(),
-            response_search_matches: Vec::new(),
+            response_search_match_count: 0,
             response_search_index: 0,
             response_parsed_json: None,
             response_table: None,
@@ -1270,8 +1271,12 @@ impl KangPosView {
             self.response_json_path_status = None;
             self.response_json_path_error = None;
             self.response_rendered_text.clear();
-            self.response_search_matches.clear();
+            self.response_search_match_count = 0;
             self.response_search_index = 0;
+            self.response_editor.update(cx, |ed, cx| {
+                ed.set_search_query("", true, cx);
+                ed.close_search(cx);
+            });
             if self.response_body_view_mode == ResponseBodyViewMode::Table {
                 self.response_body_view_mode = ResponseBodyViewMode::Code;
             }
@@ -1349,54 +1354,40 @@ impl KangPosView {
             self.response_editor.update(cx, |ed, cx| {
                 ed.set_value(display_text, win, cx);
             });
-            self.refresh_response_search_matches(false, Some(win), cx);
         } else {
             self.pending_response_text_update(display_text, cx);
-            self.refresh_response_search_matches(false, None, cx);
         }
-        cx.notify();
+        self.refresh_response_search_matches(false, cx);
     }
 
-    fn refresh_response_search_matches(
-        &mut self,
-        jump: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        self.response_search_matches =
-            find_text_matches(&self.response_rendered_text, &self.response_search_query);
-        if self.response_search_matches.is_empty()
-            || jump
-            || self.response_search_index >= self.response_search_matches.len()
-        {
-            self.response_search_index = 0;
-        }
-        if jump && !self.response_search_matches.is_empty() {
-            self.focus_current_search_match(window, cx);
-        }
+    fn refresh_response_search_matches(&mut self, jump: bool, cx: &mut Context<Self>) {
+        let query = self.response_search_query.clone();
+        let active = self.response_filter_bar_open
+            && !query.is_empty()
+            && !self.response_rendered_text.is_empty();
+        let (count, index) = self.response_editor.update(cx, |ed, cx| {
+            if !active {
+                ed.set_search_query("", true, cx);
+                ed.close_search(cx);
+                return (0, 0);
+            }
+            ed.set_search_query(query, true, cx);
+            let matcher = &ed.search_session().matcher;
+            let count = matcher.len();
+            let index = matcher.current().unwrap_or(0);
+            let active_range = matcher
+                .current()
+                .and_then(|ix| matcher.matched_ranges().get(ix).cloned());
+            if jump && let Some(range) = active_range {
+                // Scroll the active match into view without stealing focus from
+                // the "Find in response" input.
+                ed.set_selected_range(range, cx);
+            }
+            (count, index)
+        });
+        self.response_search_match_count = count;
+        self.response_search_index = index;
         cx.notify();
-    }
-
-    fn focus_current_search_match(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some(&(start, end)) = self.response_search_matches.get(self.response_search_index)
-        else {
-            return;
-        };
-        let (line, col) = byte_offset_to_position(&self.response_rendered_text, start);
-        let editor = self.response_editor.clone();
-        if let Some(win) = window {
-            editor.update(cx, |ed, cx| {
-                ed.set_cursor_position(Position::new(line, col), win, cx);
-                ed.set_selected_range(start..end, cx);
-            });
-        } else if let Some(handle) = cx.windows().into_iter().next() {
-            let _ = handle.update(cx, |_, win, cx| {
-                editor.update(cx, |ed, cx| {
-                    ed.set_cursor_position(Position::new(line, col), win, cx);
-                    ed.set_selected_range(start..end, cx);
-                });
-            });
-        }
     }
 
     pub fn toggle_response_filter_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1408,9 +1399,16 @@ impl KangPosView {
                 self.response_json_path_input
                     .update(cx, |inp, cx| inp.focus(window, cx));
             } else {
-                self.response_search_input
-                    .update(cx, |inp, cx| inp.focus(window, cx));
+                self.response_search_input.update(cx, |inp, cx| {
+                    inp.focus(window, cx);
+                    if !inp.value().is_empty() {
+                        inp.select_all(window, cx);
+                    }
+                });
             }
+            self.refresh_response_search_matches(true, cx);
+        } else {
+            self.refresh_response_search_matches(false, cx);
         }
         cx.notify();
     }
@@ -1420,9 +1418,15 @@ impl KangPosView {
             return;
         }
         self.response_tab = ResponseTab::Body;
+        self.response_body_view_mode = ResponseBodyViewMode::Code;
         self.response_filter_bar_open = true;
-        self.response_search_input
-            .update(cx, |inp, cx| inp.focus(window, cx));
+        self.response_search_input.update(cx, |inp, cx| {
+            inp.focus(window, cx);
+            if !inp.value().is_empty() {
+                inp.select_all(window, cx);
+            }
+        });
+        self.refresh_response_search_matches(true, cx);
         cx.notify();
     }
 
@@ -1493,27 +1497,28 @@ impl KangPosView {
 
     pub fn clear_response_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.response_search_query.clear();
-        self.response_search_matches.clear();
-        self.response_search_index = 0;
         self.response_search_input.update(cx, |inp, cx| {
             inp.set_value(String::new(), window, cx);
+            inp.focus(window, cx);
         });
-        cx.notify();
+        self.refresh_response_search_matches(false, cx);
     }
 
-    pub fn step_response_search_match(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let len = self.response_search_matches.len();
-        if len == 0 {
+    pub fn step_response_search_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.response_search_match_count == 0 {
             return;
         }
-        let next = (self.response_search_index as isize + delta).rem_euclid(len as isize) as usize;
-        self.response_search_index = next;
-        self.focus_current_search_match(Some(window), cx);
+        let (count, index) = self.response_editor.update(cx, |ed, cx| {
+            if delta >= 0 {
+                let _ = ed.next_search_match(cx);
+            } else {
+                let _ = ed.previous_search_match(cx);
+            }
+            let matcher = &ed.search_session().matcher;
+            (matcher.len(), matcher.current().unwrap_or(0))
+        });
+        self.response_search_match_count = count;
+        self.response_search_index = index;
         cx.notify();
     }
 
@@ -6236,7 +6241,7 @@ impl KangPosView {
                                                 search_input: &self.response_search_input,
                                                 search_query: &self.response_search_query,
                                                 search_match_count:
-                                                    self.response_search_matches.len(),
+                                                    self.response_search_match_count,
                                                 search_match_index: self.response_search_index,
                                                 table: self.response_table.as_ref(),
                                                 table_sort_col: self.response_table_sort_col,
@@ -6848,6 +6853,22 @@ impl Render for KangPosView {
                     this.close_settings_page(window, cx);
                 } else if this.history_page.is_some() {
                     this.close_history_page(window, cx);
+                } else if this.response_filter_bar_open
+                    && (this
+                        .response_search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                        || this
+                            .response_json_path_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window))
+                {
+                    this.response_filter_bar_open = false;
+                    this.refresh_response_search_matches(false, cx);
+                    this.restore_focus(window, cx);
+                    cx.notify();
                 }
             }))
             .relative()
