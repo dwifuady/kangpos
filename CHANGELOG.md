@@ -2,6 +2,26 @@
 
 All notable user-facing changes to KangPos are documented in this file.
 
+## [0.4.4] - 2026-12-29
+
+This release adds Postman Collection & Environment export, inline `{{variable}}` and URL syntax highlighting, Larik-style Command Palette scope filters, full environment management in `kangpos-mcp`, and several sidebar and response-viewer polish improvements.
+
+### Added
+- **Export to Postman (Collections v2.1 & Environments)** — Export any space's templates and nested folders as a Postman Collection v2.1 JSON file from the Templates pane header, workspace dropdown, or Command Palette (`Ctrl+K` → **Export Space to Postman Collection…**), and export environments as Postman Environment JSON from the Environment modal or `Ctrl+K` with secret values omitted by default.
+- **Inline Variable & URL Syntax Highlighting** — `{{variable}}` placeholders now render as color-coded inline pills across the URL bar, Query params, Headers, Form/Multipart body fields, Auth inputs, and non-secret Environment values (space accent for template inputs, blue for environment variables, purple for dynamic variables, red for unresolved names) with hover tooltips displaying resolved values (secrets masked). The Request Body code editor also highlights `{{vars}}` on top of JSON/XML syntax highlighting, and the resolved URL preview bar colors scheme, host, path, query pairs, and unresolved placeholders.
+- **Command Palette Scope Filters & Prefix Shortcuts** — Filter `Ctrl+K` / `Ctrl+T` results with clickable scope pills (`All`, `/ Templates`, `@ Environments`, `> Commands`, `# Tabs & Spaces`), leading prefix shortcuts (`/`, `@`, `>`, `#`), or `Tab` / `Shift+Tab` cycling, with live item counts and automatic list scrolling.
+- **MCP Environment Lifecycle & Postman Export Tools (`kangpos-mcp`)** — Expanded `kangpos-mcp` from 20 to 25 tools by adding `create_environment`, `update_environment`, `delete_environment`, `set_active_environment`, and read-only `export_postman` (collection or environment JSON with secrets omitted), keeping YAML folder sync updated automatically.
+
+### Changed
+- **Hover Tooltips on Icon Buttons** — Added descriptive tooltips across Templates pane header actions, filter clear button, folder/template row actions, tab pin/close controls, and sidebar rail buttons (**Templates**, **Settings**, **Request history**).
+- **Full-Width Sidebar Tab Titles** — Tab pin and close buttons in the left sidebar now mount only on hover instead of permanently reserving space, letting tab titles span the full row width when not hovered.
+
+### Fixed
+- **Templates Filter Clear & Variable Autocomplete Sync** — Clicking the `×` clear button in the Templates filter bar now immediately resets the filter and refreshes the list without needing another keystroke; accepting a `{{variable}}` autocomplete suggestion also immediately syncs and persists the active request.
+- **Response Search Focus & Read-Only Viewer** — Prevented Find in Response (`Ctrl+F`) from unexpectedly stealing focus and ensured the response viewer remains strictly read-only.
+
+**Full Changelog**: https://github.com/dwifuady/kangpos/compare/v0.4.3...v0.4.4
+
 ## [0.4.3] - 2026-12-23
 
 This release adds a dedicated **Workspaces** management page matching Larik SQL Studio, making it easy to organize, reorder, and hide or show spaces from one place.
