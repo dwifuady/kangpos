@@ -30,9 +30,9 @@ Most API clients try to be an everything-IDE and end up slow, cluttered, and gat
 - **Before & After Scripts** — Pure-Rust Postman-compatible `pm` JavaScript engine (`boa_engine`) with `pm.test()`, assertions, `pm.environment.set()`, plus dedicated **Tests** and **Console** response tabs.
 - **Response Power Tools** — JSONPath filtering (`$.data[*].name`), in-response search (`Ctrl+F`), sortable **JSON → Table** view, **Response Diff** (previous vs. current with status/timing/size deltas), and built-in **PDF** and **Image** response viewers.
 - **Request History (`Ctrl+H`)** — Searchable, status-filterable run log per Space with one-click reopen/replay.
-- **Import & Paste cURL** — Paste any `curl` command directly into the URL bar (or via `Ctrl+K`), or import Postman Collections (v2.0/v2.1), Postman Environments, and OpenAPI 3.x / Swagger 2.0 (JSON/YAML) with automatic typed-input inference.
+- **Import, Export & Paste cURL** — Paste any `curl` command directly into the URL bar (or via `Ctrl+K`), import Postman Collections (v2.0/v2.1), Postman Environments, and OpenAPI 3.x / Swagger 2.0 (JSON/YAML) with automatic typed-input inference, and export Spaces or Environments to Postman JSON.
 - **Folder Sync** — Optionally mirror a Space's templates and environments to clean, Git-friendly YAML files with live file watching.
-- **MCP Server (`kangpos-mcp`)** — 20 tools for inspecting, authoring, restructuring, importing, and running requests over stdio, with `--read-only` mode, secret redaction, live UI refresh, and one-click JSON config copy in **Settings → MCP Server**.
+- **MCP Server (`kangpos-mcp`)** — 25 tools for inspecting, authoring, managing environments, restructuring, importing/exporting, and running requests over stdio, with `--read-only` mode, secret redaction, live UI refresh, and one-click JSON config copy in **Settings → MCP Server**.
 
 ---
 

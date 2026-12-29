@@ -16,6 +16,7 @@ use kangpos_core::{EnvVariable, SPACE_COLORS, env_variables_from_value};
 use crate::completion::filter_folder_suggestions;
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette, parse_hex_color};
+use crate::var_highlight::{sync_input_var_tokens, var_highlighted_input_simple};
 use studio_shell::motion::animate_card_enter;
 pub use studio_shell::rail::{WORKSPACE_ICONS, workspace_icon_name};
 
@@ -57,11 +58,13 @@ impl EnvModalState {
         let rows = initial
             .map(|env| build_env_rows(&env_variables_from_value(&env.variables), window, cx))
             .unwrap_or_default();
-        Self {
+        let state = Self {
             selected_env_id: initial.map(|e| e.id.clone()),
             name_input,
             rows,
-        }
+        };
+        state.sync_row_var_tokens(cx);
+        state
     }
 
     pub fn load_env(
@@ -75,6 +78,24 @@ impl EnvModalState {
             s.set_value(env.name.clone(), window, cx);
         });
         self.rows = build_env_rows(&env_variables_from_value(&env.variables), window, cx);
+        self.sync_row_var_tokens(cx);
+    }
+
+    pub fn sync_row_var_tokens(&self, cx: &mut gpui_kit::App) {
+        let vars = self.collect_vars(cx);
+        let empty_params = Vec::new();
+        let empty_values = kangpos_core::ParamValues::new();
+        let ctx = kangpos_core::variables::ResolveContext {
+            params: &empty_params,
+            param_values: &empty_values,
+            env: &vars,
+            locals: None,
+        };
+        for row in &self.rows {
+            if !row.secret {
+                sync_input_var_tokens(&row.value, &ctx, cx);
+            }
+        }
     }
 
     pub fn collect_vars(&self, cx: &gpui_kit::App) -> Vec<EnvVariable> {
@@ -301,6 +322,7 @@ pub fn render_env_modal(
                             if let Some(sel_id) = modal.selected_env_id.clone() {
                                 let sel_del = sel_id.clone();
                                 let sel_act = sel_id.clone();
+                                let sel_exp = sel_id.clone();
                                 let is_active = active_env_id == Some(sel_id.as_str());
                                 v_flex()
                                     .flex_1()
@@ -473,10 +495,13 @@ pub fn render_env_modal(
                                                                             mono_font.clone(),
                                                                         )
                                                                         .child(
-                                                                            Input::new(&row.value)
-                                                                                .appearance(false)
-                                                                                .bordered(false)
-                                                                                .xsmall(),
+                                                                            var_highlighted_input_simple(
+                                                                                &row.value,
+                                                                                mono_font.clone(),
+                                                                                arc,
+                                                                                palette,
+                                                                            )
+                                                                            .xsmall(),
                                                                         ),
                                                                 ),
                                                         )
@@ -587,6 +612,35 @@ pub fn render_env_modal(
                                             .child(
                                                 h_flex()
                                                     .gap(px(8.0))
+                                                    .child(
+                                                        h_flex()
+                                                            .id("env-export-postman-btn")
+                                                            .h(px(30.0))
+                                                            .px(px(10.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(palette.subtle_fill)
+                                                            .hover(|s| s.bg(palette.subtle_hover))
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .cursor_pointer()
+                                                            .text_xs()
+                                                            .text_color(palette.text_primary)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.trigger_export_postman_environment(
+                                                                        Some(sel_exp.clone()),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::Download)
+                                                                    .size(px(12.0))
+                                                                    .text_color(palette.text_secondary),
+                                                            )
+                                                            .child("Export Postman"),
+                                                    )
                                                     .child(
                                                         div()
                                                             .id("env-save-btn")

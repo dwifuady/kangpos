@@ -14,6 +14,7 @@ mod studio;
 mod templates_pane;
 mod theme;
 mod update_banner;
+mod var_highlight;
 mod workspaces_page;
 
 use std::sync::Arc;

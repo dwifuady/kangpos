@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -869,6 +870,11 @@ impl TemplatesPaneView {
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(palette.subtle_fill))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("New template in folder")
+                                            .text_xs()
+                                            .build(window, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -898,6 +904,11 @@ impl TemplatesPaneView {
                                         .items_center()
                                         .justify_center()
                                         .hover(|s| s.bg(palette.subtle_fill))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Rename folder")
+                                                .text_xs()
+                                                .build(window, cx)
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
@@ -930,6 +941,11 @@ impl TemplatesPaneView {
                                             .items_center()
                                             .justify_center()
                                             .hover(|s| s.bg(palette.danger.opacity(0.18)))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Delete empty folder")
+                                                    .text_xs()
+                                                    .build(window, cx)
+                                            })
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
@@ -1119,6 +1135,15 @@ fn render_template_hover_actions(
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(palette.subtle_fill))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if is_pinned {
+                        "Unpin request"
+                    } else {
+                        "Pin request"
+                    })
+                    .text_xs()
+                    .build(window, cx)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -1149,6 +1174,11 @@ fn render_template_hover_actions(
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(palette.subtle_fill))
+                .tooltip(|window, cx| {
+                    Tooltip::new("Rename or move template")
+                        .text_xs()
+                        .build(window, cx)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -1171,6 +1201,7 @@ fn render_template_hover_actions(
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(palette.danger.opacity(0.18)))
+                .tooltip(|window, cx| Tooltip::new("Delete template").text_xs().build(window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -1291,6 +1322,9 @@ impl Render for TemplatesPaneView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.subtle_hover))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("New folder").text_xs().build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let _ = this.studio.update(cx, |studio, cx| {
                                             studio.open_new_folder_modal(window, cx);
@@ -1312,6 +1346,9 @@ impl Render for TemplatesPaneView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.subtle_hover))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("New template").text_xs().build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let _ = this.studio.update(cx, |studio, cx| {
                                             studio.open_new_template_modal(None, window, cx);
@@ -1333,6 +1370,11 @@ impl Render for TemplatesPaneView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.subtle_hover))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Import Postman / OpenAPI")
+                                            .text_xs()
+                                            .build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let _ = this.studio.update(cx, |studio, cx| {
                                             studio.trigger_import_dialog(window, cx);
@@ -1340,6 +1382,32 @@ impl Render for TemplatesPaneView {
                                     }))
                                     .child(
                                         Icon::new(IconName::FolderOpen)
+                                            .size(px(13.0))
+                                            .text_color(palette.text_secondary),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("tpl-pane-export")
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.subtle_hover))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Export to Postman")
+                                            .text_xs()
+                                            .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let _ = this.studio.update(cx, |studio, cx| {
+                                            studio.trigger_export_postman_collection(window, cx);
+                                        });
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Download)
                                             .size(px(13.0))
                                             .text_color(palette.text_secondary),
                                     ),
@@ -1354,6 +1422,11 @@ impl Render for TemplatesPaneView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.subtle_hover))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Close Templates pane (Ctrl+B)")
+                                            .text_xs()
+                                            .build(window, cx)
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let _ = this.studio.update(cx, |studio, cx| {
                                             studio.toggle_templates_pane(cx);
@@ -1408,9 +1481,12 @@ impl Render for TemplatesPaneView {
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(palette.subtle_hover))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Clear filter").text_xs().build(window, cx)
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.filter_input.update(cx, |s, cx| {
-                                                s.set_value("", window, cx);
+                                            let _ = this.studio.update(cx, |studio, cx| {
+                                                studio.clear_templates_filter(window, cx);
                                             });
                                         }))
                                         .child(

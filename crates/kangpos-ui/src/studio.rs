@@ -11,6 +11,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -19,6 +20,9 @@ use gpui_kit::{
     MouseButton, ParentElement as _, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     Window, WindowControlArea, actions, div, px, transparent_black,
+};
+use kangpos_core::exporters::postman::{
+    PostmanCollectionExportOptions, export_postman_collection, export_postman_environment,
 };
 use kangpos_core::folder_tree::{folder_name, folder_parent};
 use kangpos_core::http::{HttpState, SendOptions, send as http_send};
@@ -56,9 +60,9 @@ use kangpos_core::{
 use serde_json::json;
 
 use crate::command_palette::{
-    PaletteAction, PaletteEnvSummary, PaletteItem, PaletteMode, PaletteSnapshot,
+    PaletteAction, PaletteEnvSummary, PaletteItem, PaletteMode, PaletteScope, PaletteSnapshot,
     PaletteSpaceSummary, PaletteTabSummary, PaletteTemplateSummary, build_palette_items,
-    render_command_palette,
+    child_index_for_palette_item, parse_query_scope, render_command_palette, strip_scope_prefix,
 };
 use crate::completion::{
     KangPosVariableCompletionProvider, VarAutocompleteState, VariableCompletionSnapshot,
@@ -109,6 +113,10 @@ use crate::theme::{
     ArcSpaceTheme, StudioPalette, apply_kangpos_theme, method_color, parse_hex_color,
 };
 use crate::update_banner::{UpdateState, new_update_state, render_update_banner};
+use crate::var_highlight::{
+    VarHoverTooltipState, decode_var_token_id, render_var_hover_tooltip,
+    sync_editor_var_decorations, sync_input_var_tokens,
+};
 use crate::workspaces_page::render_manage_workspaces_page;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
@@ -230,6 +238,7 @@ pub struct KangPosView {
     var_completion_snapshot: Arc<RwLock<VariableCompletionSnapshot>>,
     script_completion_snapshot: Arc<RwLock<ScriptCompletionSnapshot>>,
     var_autocomplete: Option<VarAutocompleteState>,
+    var_hover_tooltip: Option<VarHoverTooltipState>,
     template_just_updated_tab: Option<String>,
     template_updated_gen: u64,
 
@@ -297,6 +306,7 @@ pub struct KangPosView {
     env_dropdown_open: bool,
     palette_open: bool,
     palette_mode: PaletteMode,
+    palette_scope: PaletteScope,
     palette_input: Entity<InputState>,
     _palette_sub: Subscription,
     palette_scroll: ScrollHandle,
@@ -314,6 +324,7 @@ pub struct KangPosView {
     renaming_tab_id: Option<String>,
     rename_tab_input: Entity<InputState>,
     _rename_tab_sub: Subscription,
+    hovered_tab_id: Option<String>,
 
     // Animation counters & status notice
     rail_toggle_gen: u64,
@@ -589,7 +600,8 @@ impl KangPosView {
             cx.new(|cx| TemplatesPaneView::new(weak_self, templates_filter_input.clone(), cx));
 
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search templates, commands, spaces…")
+            InputState::new(window, cx)
+                .placeholder("Type a command, template, environment, tab, or space…")
         });
         let _palette_sub = cx.subscribe_in(
             &palette_input,
@@ -674,6 +686,7 @@ impl KangPosView {
             var_completion_snapshot,
             script_completion_snapshot,
             var_autocomplete: None,
+            var_hover_tooltip: None,
             template_just_updated_tab: None,
             template_updated_gen: 0,
             in_flight_tab_id: None,
@@ -733,6 +746,7 @@ impl KangPosView {
             env_dropdown_open: false,
             palette_open: false,
             palette_mode: PaletteMode::NewTab,
+            palette_scope: PaletteScope::All,
             palette_input,
             _palette_sub,
             palette_scroll: ScrollHandle::new(),
@@ -748,6 +762,7 @@ impl KangPosView {
             renaming_tab_id: None,
             rename_tab_input,
             _rename_tab_sub,
+            hovered_tab_id: None,
             rail_toggle_gen: 0,
             rail_peek: RailPeekState::default(),
             space_swipe: SpaceSwipeGesture::default(),
@@ -760,6 +775,7 @@ impl KangPosView {
         };
         view.ensure_active_space_in_footer_window();
         view.rebuild_template_rows(cx);
+        view.sync_all_var_highlights(cx);
         view.recompute_response_tools(Some(window), cx);
         view.sync_pdf_viewer(cx);
         view.sync_image_viewer(cx);
@@ -890,6 +906,122 @@ impl KangPosView {
         }
     }
 
+    pub fn handle_var_token_hover(
+        &mut self,
+        token_id: String,
+        bounds: gpui_kit::Bounds<Pixels>,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            let (source, name) = decode_var_token_id(&token_id);
+            let name = name.to_string();
+            let same = self
+                .var_hover_tooltip
+                .as_ref()
+                .is_some_and(|t| t.token_id == token_id && t.bounds == bounds);
+            if !same {
+                self.var_hover_tooltip = Some(VarHoverTooltipState {
+                    token_id,
+                    name,
+                    source,
+                    bounds,
+                });
+                cx.notify();
+            }
+        } else if self
+            .var_hover_tooltip
+            .as_ref()
+            .is_some_and(|t| t.token_id == token_id)
+        {
+            self.var_hover_tooltip = None;
+            cx.notify();
+        }
+    }
+
+    fn current_arc_and_palette_for_highlights(&self, cx: &App) -> (ArcSpaceTheme, StudioPalette) {
+        let is_dark = cx.theme().is_dark();
+        let space_hex = self
+            .active_space()
+            .and_then(|s| s.color.as_deref())
+            .unwrap_or(DEFAULT_SPACE_COLOR);
+        let arc = ArcSpaceTheme::build(space_hex, is_dark, true);
+        let palette = StudioPalette::for_mode(if is_dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        });
+        (arc, palette)
+    }
+
+    fn sync_single_input_var_tokens(&self, input: &Entity<InputState>, cx: &mut Context<Self>) {
+        let env_vars = self.active_env_vars();
+        let ctx = ResolveContext {
+            params: &self.active_request.params,
+            param_values: &self.active_param_values,
+            env: &env_vars,
+            locals: None,
+        };
+        sync_input_var_tokens(input, &ctx, cx);
+    }
+
+    fn sync_body_var_decorations(&self, cx: &mut Context<Self>) {
+        let env_vars = self.active_env_vars();
+        let ctx = ResolveContext {
+            params: &self.active_request.params,
+            param_values: &self.active_param_values,
+            env: &env_vars,
+            locals: None,
+        };
+        let (arc, palette) = self.current_arc_and_palette_for_highlights(cx);
+        sync_editor_var_decorations(
+            &self.request_editors.body_editor,
+            &self.request_editors.body_var_decorations,
+            &ctx,
+            arc,
+            palette,
+            cx,
+        );
+    }
+
+    fn sync_all_var_highlights(&self, cx: &mut Context<Self>) {
+        let env_vars = self.active_env_vars();
+        let ctx = ResolveContext {
+            params: &self.active_request.params,
+            param_values: &self.active_param_values,
+            env: &env_vars,
+            locals: None,
+        };
+        let (arc, palette) = self.current_arc_and_palette_for_highlights(cx);
+        let ed = &self.request_editors;
+
+        sync_input_var_tokens(&ed.url_input, &ctx, cx);
+        for row in &ed.query_inputs {
+            sync_input_var_tokens(&row.key, &ctx, cx);
+            sync_input_var_tokens(&row.value, &ctx, cx);
+        }
+        for row in &ed.header_inputs {
+            sync_input_var_tokens(&row.key, &ctx, cx);
+            sync_input_var_tokens(&row.value, &ctx, cx);
+        }
+        for row in &ed.body_field_inputs {
+            sync_input_var_tokens(&row.key, &ctx, cx);
+            sync_input_var_tokens(&row.value, &ctx, cx);
+        }
+        sync_input_var_tokens(&ed.auth_bearer_input, &ctx, cx);
+        sync_input_var_tokens(&ed.auth_basic_user_input, &ctx, cx);
+        sync_input_var_tokens(&ed.auth_apikey_key_input, &ctx, cx);
+        sync_input_var_tokens(&ed.auth_apikey_val_input, &ctx, cx);
+        sync_editor_var_decorations(
+            &ed.body_editor,
+            &ed.body_var_decorations,
+            &ctx,
+            arc,
+            palette,
+            cx,
+        );
+    }
+
     fn refresh_var_autocomplete(
         &mut self,
         input: &Entity<InputState>,
@@ -986,12 +1118,105 @@ impl KangPosView {
         let (new_text, new_cursor_byte) =
             apply_variable_completion(&current, ac.replace_start, ac.replace_end, &item.name);
         let utf16_col = new_text[..new_cursor_byte].encode_utf16().count() as u32;
+        let updated_text = new_text.clone();
         target.update(cx, |input, cx| {
             input.set_value(new_text, window, cx);
             input.set_cursor_position(Position::new(0, utf16_col), window, cx);
             input.focus(window, cx);
         });
+        self.sync_active_request_from_input(&target, &updated_text, window, cx);
+        self.sync_single_input_var_tokens(&target, cx);
         cx.notify();
+    }
+
+    fn sync_active_request_from_input(
+        &mut self,
+        target: &Entity<InputState>,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tid = target.entity_id();
+        if self.request_editors.url_input.entity_id() == tid {
+            self.sync_query_from_url_input(value, window, cx);
+            return;
+        }
+        for (idx, row) in self.request_editors.query_inputs.iter().enumerate() {
+            if row.key.entity_id() == tid {
+                if let Some(r) = self.active_request.query.get_mut(idx) {
+                    r.key = value.to_string();
+                    self.sync_url_input_from_query(window, cx);
+                    self.persist_active_tab();
+                }
+                return;
+            }
+            if row.value.entity_id() == tid {
+                if let Some(r) = self.active_request.query.get_mut(idx) {
+                    r.value = value.to_string();
+                    self.sync_url_input_from_query(window, cx);
+                    self.persist_active_tab();
+                }
+                return;
+            }
+        }
+        for (idx, row) in self.request_editors.header_inputs.iter().enumerate() {
+            if row.key.entity_id() == tid {
+                if let Some(r) = self.active_request.headers.get_mut(idx) {
+                    r.key = value.to_string();
+                    self.persist_active_tab();
+                }
+                return;
+            }
+            if row.value.entity_id() == tid {
+                if let Some(r) = self.active_request.headers.get_mut(idx) {
+                    r.value = value.to_string();
+                    self.persist_active_tab();
+                }
+                return;
+            }
+        }
+        for (idx, row) in self.request_editors.body_field_inputs.iter().enumerate() {
+            if row.key.entity_id() == tid {
+                if let Some(f) = self.active_request.body.fields.get_mut(idx) {
+                    f.key = value.to_string();
+                    self.persist_active_tab();
+                }
+                return;
+            }
+            if row.value.entity_id() == tid {
+                if let Some(f) = self.active_request.body.fields.get_mut(idx) {
+                    f.value = value.to_string();
+                    self.persist_active_tab();
+                }
+                return;
+            }
+        }
+        if self.request_editors.auth_bearer_input.entity_id() == tid {
+            if let AuthSpec::Bearer { token } = &mut self.active_request.auth {
+                *token = value.to_string();
+                self.persist_active_tab();
+            }
+        } else if self.request_editors.auth_basic_user_input.entity_id() == tid {
+            if let AuthSpec::Basic { username, .. } = &mut self.active_request.auth {
+                *username = value.to_string();
+                self.persist_active_tab();
+            }
+        } else if self.request_editors.auth_basic_pass_input.entity_id() == tid {
+            if let AuthSpec::Basic { password, .. } = &mut self.active_request.auth {
+                *password = value.to_string();
+                self.persist_active_tab();
+            }
+        } else if self.request_editors.auth_apikey_key_input.entity_id() == tid {
+            if let AuthSpec::ApiKey { key, .. } = &mut self.active_request.auth {
+                *key = value.to_string();
+                self.persist_active_tab();
+            }
+        } else if self.request_editors.auth_apikey_val_input.entity_id() == tid
+            && let AuthSpec::ApiKey { value: v, .. } = &mut self.active_request.auth
+        {
+            *v = value.to_string();
+            self.persist_active_tab();
+        }
     }
 
     fn is_active_request_dirty(&self, active_tab: Option<&Tab>) -> bool {
@@ -1030,6 +1255,7 @@ impl KangPosView {
             .list_template_folders(&self.active_space_id)
             .unwrap_or_default();
         self.sync_var_completion_snapshot();
+        self.sync_all_var_highlights(cx);
         self.rebuild_template_rows(cx);
     }
 
@@ -1072,6 +1298,7 @@ impl KangPosView {
     fn sync_editors_to_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.suppress_sync = true;
         self.var_autocomplete = None;
+        self.var_hover_tooltip = None;
         self.sync_var_completion_snapshot();
         let (editors, subs, query_subs) = build_request_editors(
             &self.active_request,
@@ -1085,6 +1312,7 @@ impl KangPosView {
         self.request_editors = editors;
         self._editor_subs = subs;
         self._query_subs = query_subs;
+        self.sync_all_var_highlights(cx);
         self.sync_response_editor(window, cx);
         self.suppress_sync = false;
     }
@@ -1117,6 +1345,7 @@ impl KangPosView {
             self.request_editors.url_input.update(cx, |input, cx| {
                 input.set_value(formatted, window, cx);
             });
+            self.sync_single_input_var_tokens(&self.request_editors.url_input, cx);
             self.suppress_sync = false;
         }
     }
@@ -1150,6 +1379,17 @@ impl KangPosView {
                 build_query_row_editors(&self.active_request.query, window, cx);
             self.request_editors.query_inputs = query_inputs;
             self._query_subs = query_subs;
+        }
+        let env_vars = self.active_env_vars();
+        let ctx = ResolveContext {
+            params: &self.active_request.params,
+            param_values: &self.active_param_values,
+            env: &env_vars,
+            locals: None,
+        };
+        for row in &self.request_editors.query_inputs {
+            sync_input_var_tokens(&row.key, &ctx, cx);
+            sync_input_var_tokens(&row.value, &ctx, cx);
         }
         self.suppress_sync = false;
     }
@@ -1210,6 +1450,7 @@ impl KangPosView {
             *slot = updated;
         }
         self.sync_var_completion_snapshot();
+        self.sync_all_var_highlights(cx);
         cx.notify();
     }
 
@@ -2064,6 +2305,15 @@ impl KangPosView {
 
     pub fn set_template_filter_mode(&mut self, mode: TemplateFilterMode, cx: &mut Context<Self>) {
         self.templates_filter_mode = mode;
+        self.rebuild_template_rows(cx);
+    }
+
+    pub fn clear_templates_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.templates_filter_query.clear();
+        self._templates_filter_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         self.rebuild_template_rows(cx);
     }
 
@@ -4183,6 +4433,7 @@ impl KangPosView {
         }
         self.env_dropdown_open = false;
         self.sync_var_completion_snapshot();
+        self.sync_all_var_highlights(cx);
         cx.notify();
     }
 
@@ -4274,6 +4525,8 @@ impl KangPosView {
                 m.rows.clear();
             }
         }
+        self.sync_var_completion_snapshot();
+        self.sync_all_var_highlights(cx);
         cx.notify();
     }
 
@@ -4353,6 +4606,11 @@ impl KangPosView {
             .db
             .list_environments(&self.active_space_id)
             .unwrap_or_default();
+        if let Some(m) = self.env_modal.as_ref() {
+            m.sync_row_var_tokens(cx);
+        }
+        self.sync_var_completion_snapshot();
+        self.sync_all_var_highlights(cx);
         self.set_notice("Environment saved", cx);
     }
 
@@ -4700,6 +4958,121 @@ impl KangPosView {
         );
     }
 
+    // ---- Export (Postman Collection / Environment) ----
+
+    pub fn trigger_export_postman_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.templates.is_empty() {
+            self.set_notice(
+                "No saved templates in this space to export (save a request as a template first)",
+                cx,
+            );
+            return;
+        }
+        let space_name = self
+            .active_space()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "KangPos Collection".into());
+        let doc = export_postman_collection(
+            &space_name,
+            &self.templates,
+            &self.template_folders,
+            &PostmanCollectionExportOptions::default(),
+        );
+        let json_bytes = match serde_json::to_vec_pretty(&doc) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_notice(format!("Could not serialize collection: {e}"), cx);
+                return;
+            }
+        };
+        let suggested = format!("{}.postman_collection.json", sync::slug(&space_name));
+        let default_dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let window_handle = window.window_handle();
+        let tpl_count = self.templates.len();
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let write_res = std::fs::write(&path, &json_bytes);
+                let _ = window_handle.update(cx, |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| match write_res {
+                        Ok(()) => {
+                            this.set_notice(
+                                format!("Exported {tpl_count} template(s) to {}", path.display()),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            this.set_notice(format!("Could not save Postman collection: {e}"), cx);
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_export_postman_environment(
+        &mut self,
+        env_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let env = match env_id.as_deref() {
+            Some(id) => self.environments.iter().find(|e| e.id == id).cloned(),
+            None => self.active_environment().cloned(),
+        };
+        let Some(env) = env else {
+            self.set_notice("No active environment to export", cx);
+            return;
+        };
+        let vars = env_variables_from_value(&env.variables);
+        let secret_count = vars.iter().filter(|v| v.is_secret()).count();
+        let doc = export_postman_environment(&env, false);
+        let json_bytes = match serde_json::to_vec_pretty(&doc) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_notice(format!("Could not serialize environment: {e}"), cx);
+                return;
+            }
+        };
+        let suggested = format!("{}.postman_environment.json", sync::slug(&env.name));
+        let default_dir = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let window_handle = window.window_handle();
+        let env_name = env.name.clone();
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let write_res = std::fs::write(&path, &json_bytes);
+                let _ = window_handle.update(cx, |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| match write_res {
+                        Ok(()) => {
+                            let secret_note = if secret_count > 0 {
+                                format!(" ({secret_count} secret value(s) left blank)")
+                            } else {
+                                String::new()
+                            };
+                            this.set_notice(
+                                format!(
+                                    "Exported environment \"{env_name}\" to {}{secret_note}",
+                                    path.display()
+                                ),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            this.set_notice(format!("Could not save Postman environment: {e}"), cx);
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     // ---- Command Palette / Template Picker ----
 
     pub fn open_command_palette(
@@ -4709,6 +5082,7 @@ impl KangPosView {
         cx: &mut Context<Self>,
     ) {
         self.palette_mode = mode;
+        self.palette_scope = PaletteScope::All;
         self.palette_open = true;
         self.palette_selected = 0;
         self.workspace_dropdown_open = false;
@@ -4718,6 +5092,42 @@ impl KangPosView {
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    pub fn set_palette_scope(
+        &mut self,
+        scope: PaletteScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_scope = scope;
+        self.palette_selected = 0;
+        let current = self.palette_input.read(cx).value().to_string();
+        let stripped = strip_scope_prefix(&current).to_string();
+        self.palette_input.update(cx, |s, cx| {
+            if stripped != current {
+                s.set_value(stripped, window, cx);
+            }
+            s.focus(window, cx);
+        });
+        self.palette_scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    pub fn cycle_palette_scope(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.palette_input.read(cx).value();
+        let (effective, _) = parse_query_scope(self.palette_scope, current.as_str());
+        let next = if reverse {
+            effective.prev()
+        } else {
+            effective.next()
+        };
+        self.set_palette_scope(next, window, cx);
     }
 
     pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4811,7 +5221,12 @@ impl KangPosView {
                 .collect(),
         };
         let query = self.palette_input.read(cx).value();
-        build_palette_items(self.palette_mode, &snapshot, query.as_str())
+        build_palette_items(
+            self.palette_mode,
+            self.palette_scope,
+            &snapshot,
+            query.as_str(),
+        )
     }
 
     fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4861,6 +5276,12 @@ impl KangPosView {
             PaletteAction::ToggleResponsePane => self.toggle_response_pane(cx),
             PaletteAction::ManageEnvironments => self.open_env_modal(window, cx),
             PaletteAction::ImportFile => self.trigger_import_dialog(window, cx),
+            PaletteAction::ExportPostmanCollection => {
+                self.trigger_export_postman_collection(window, cx)
+            }
+            PaletteAction::ExportPostmanEnvironment => {
+                self.trigger_export_postman_environment(None, window, cx)
+            }
             PaletteAction::CreateSpace => self.open_new_space_modal(window, cx),
             PaletteAction::EditSpace => self.open_edit_space_modal(window, cx),
             PaletteAction::ManageWorkspaces => self.open_manage_workspaces(cx),
@@ -5033,6 +5454,7 @@ impl KangPosView {
         self.theme = pref;
         let _ = self.db.set_app_state("theme", &json!(pref));
         apply_kangpos_theme(pref, Some(window), cx);
+        self.sync_all_var_highlights(cx);
         cx.notify();
     }
 
@@ -5285,6 +5707,11 @@ impl KangPosView {
                                     .cursor_pointer()
                                     .when(self.templates_pane_open, |d| d.bg(arc.dock_active_bg))
                                     .hover(|s| s.bg(arc.tab_hover_bg))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Toggle Templates pane (Ctrl+B)")
+                                            .text_xs()
+                                            .build(window, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -5509,6 +5936,11 @@ impl KangPosView {
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(arc.tab_hover_bg))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Settings (Ctrl+,)")
+                                .text_xs()
+                                .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_settings_page(cx);
                         }))
@@ -5676,6 +6108,11 @@ impl KangPosView {
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(arc.tab_hover_bg))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Request history (Ctrl+H)")
+                                .text_xs()
+                                .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_history_page(window, cx);
                         }))
@@ -5716,17 +6153,18 @@ impl KangPosView {
         let method = spec.method;
         let m_color = method_color(method, arc.is_dark);
         let is_renaming = self.renaming_tab_id.as_deref() == Some(tab.id.as_str());
+        let is_hovered = self.hovered_tab_id.as_deref() == Some(tab.id.as_str());
         let is_sending = self.in_flight_tab_id.as_deref() == Some(tab.id.as_str());
 
         let tid_click = tab.id.clone();
         let tid_dbl = tab.id.clone();
+        let tid_hover = tab.id.clone();
         let tid_close = tab.id.clone();
         let tid_pin = tab.id.clone();
         let tid_over = tab.id.clone();
         let tid_drop = tab.id.clone();
         let space_id_over = self.active_space_id.clone();
         let space_id_drop = self.active_space_id.clone();
-        let group_name = SharedString::from(format!("tab-row-{}", tab.id));
 
         let payload = DraggedTab {
             space_id: self.active_space_id.clone(),
@@ -5737,7 +6175,6 @@ impl KangPosView {
 
         h_flex()
             .id(SharedString::from(format!("rail-tab-{}", tab.id)))
-            .group(group_name.clone())
             .h(px(34.0))
             .px(px(8.0))
             .rounded(px(9.0))
@@ -5750,7 +6187,20 @@ impl KangPosView {
                     .border_1()
                     .border_color(arc.tab_active_border)
             })
-            .when(!is_active, |el| el.hover(|s| s.bg(arc.tab_hover_bg)))
+            .when(!is_active && is_hovered, |el| el.bg(arc.tab_hover_bg))
+            .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                let next = if hovered {
+                    Some(tid_hover.clone())
+                } else if this.hovered_tab_id.as_deref() == Some(tid_hover.as_str()) {
+                    None
+                } else {
+                    return;
+                };
+                if this.hovered_tab_id != next {
+                    this.hovered_tab_id = next;
+                    cx.notify();
+                }
+            }))
             .on_drag(payload, move |dragged, _, _, cx| {
                 cx.new(|_| DragGhostView {
                     label: dragged.label.clone(),
@@ -5832,15 +6282,13 @@ impl KangPosView {
                             .into_any_element()
                     }),
             )
-            .when(!is_renaming, |row| {
+            .when(!is_renaming && is_hovered, |row| {
                 let is_pinned = tab.is_pinned;
                 row.child(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(2.0))
-                        .opacity(0.0)
-                        .group_hover(group_name, |s| s.opacity(1.0))
                         .child(
                             div()
                                 .id(SharedString::from(format!("tab-pin-{}", tab.id)))
@@ -5850,6 +6298,11 @@ impl KangPosView {
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(arc.tab_hover_bg))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(if is_pinned { "Unpin tab" } else { "Pin tab" })
+                                        .text_xs()
+                                        .build(window, cx)
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -5874,6 +6327,11 @@ impl KangPosView {
                                 .items_center()
                                 .justify_center()
                                 .hover(|s| s.bg(arc.tab_hover_bg))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Close tab (Ctrl+W)")
+                                        .text_xs()
+                                        .build(window, cx)
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
@@ -6518,6 +6976,33 @@ impl KangPosView {
             )
             .child(
                 h_flex()
+                    .id("ws-flyout-export-postman")
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.subtle_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.workspace_dropdown_open = false;
+                        cx.notify();
+                        this.trigger_export_postman_collection(window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::Download)
+                            .size(px(12.5))
+                            .text_color(palette.text_secondary),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text_primary)
+                            .child("Export Space to Postman…"),
+                    ),
+            )
+            .child(
+                h_flex()
                     .id("ws-flyout-new")
                     .h(px(30.0))
                     .px(px(8.0))
@@ -6689,6 +7174,32 @@ impl Render for KangPosView {
             .id("kangpos-root")
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.palette_open {
+                    match event.keystroke.key.as_str() {
+                        "tab" => {
+                            this.cycle_palette_scope(event.keystroke.modifiers.shift, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "down" | "up" => {
+                            let items = this.current_palette_items(window, cx);
+                            if !items.is_empty() {
+                                let delta = if event.keystroke.key.as_str() == "down" {
+                                    1
+                                } else {
+                                    -1
+                                };
+                                this.step_palette_selection(delta, items.len(), cx);
+                                let child_idx =
+                                    child_index_for_palette_item(&items, this.palette_selected);
+                                this.palette_scroll.scroll_to_item(child_idx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if this.var_autocomplete.is_some() {
                     match event.keystroke.key.as_str() {
                         "down" => {
@@ -7168,6 +7679,7 @@ impl Render for KangPosView {
                 let sel = self.palette_selected.min(items.len().saturating_sub(1));
                 el.child(render_command_palette(
                     self.palette_mode,
+                    self.palette_scope,
                     &self.palette_input,
                     &self.palette_scroll,
                     &items,
@@ -7212,6 +7724,24 @@ impl Render for KangPosView {
             .when(self.update.banner_visible(), |el| {
                 el.child(render_update_banner(&self.update, palette, cx))
             })
+            .when_some(
+                self.var_hover_tooltip
+                    .as_ref()
+                    .filter(|_| self.var_autocomplete.is_none()),
+                |el, tooltip| {
+                    let env_vars = self.active_env_vars();
+                    el.child(render_var_hover_tooltip(
+                        tooltip,
+                        &self.active_request,
+                        &self.active_param_values,
+                        &env_vars,
+                        window.viewport_size(),
+                        arc,
+                        palette,
+                        cx,
+                    ))
+                },
+            )
             .when_some(self.var_autocomplete.as_ref(), |el, ac| {
                 el.child(render_var_autocomplete_popover(
                     ac,
@@ -7259,6 +7789,7 @@ fn build_query_row_editors(
                             this.sync_url_input_from_query(window, cx);
                             this.persist_active_tab();
                         }
+                        this.sync_single_input_var_tokens(entity, cx);
                         this.refresh_var_autocomplete(entity, window, cx);
                         cx.notify();
                     }
@@ -7281,6 +7812,7 @@ fn build_query_row_editors(
                             this.sync_url_input_from_query(window, cx);
                             this.persist_active_tab();
                         }
+                        this.sync_single_input_var_tokens(entity, cx);
                         this.refresh_var_autocomplete(entity, window, cx);
                         cx.notify();
                     }
@@ -7331,6 +7863,7 @@ fn build_request_editors(
                         return;
                     }
                     this.sync_query_from_url_input(&raw, window, cx);
+                    this.sync_single_input_var_tokens(entity, cx);
                     this.refresh_var_autocomplete(entity, window, cx);
                 }
                 InputEvent::Blur => {
@@ -7363,10 +7896,14 @@ fn build_request_editors(
         )));
         ed
     });
+    let body_var_decorations = body_editor.update(cx, |ed, cx| {
+        ed.create_decorations_collection(Vec::new(), cx)
+    });
     subs.push(
         cx.subscribe(&body_editor, |this, entity, ev: &InputEvent, cx| {
             if !this.suppress_sync && matches!(ev, InputEvent::Change) {
                 this.active_request.body.raw = entity.read(cx).text().to_string();
+                this.sync_body_var_decorations(cx);
                 this.persist_active_tab();
                 cx.notify();
             }
@@ -7446,6 +7983,7 @@ fn build_request_editors(
                             r.key = entity.read(cx).value().to_string();
                             this.persist_active_tab();
                         }
+                        this.sync_single_input_var_tokens(entity, cx);
                         this.refresh_var_autocomplete(entity, window, cx);
                         cx.notify();
                     }
@@ -7467,6 +8005,7 @@ fn build_request_editors(
                             r.value = entity.read(cx).value().to_string();
                             this.persist_active_tab();
                         }
+                        this.sync_single_input_var_tokens(entity, cx);
                         this.refresh_var_autocomplete(entity, window, cx);
                         cx.notify();
                     }
@@ -7508,6 +8047,7 @@ fn build_request_editors(
                             f.key = entity.read(cx).value().to_string();
                             this.persist_active_tab();
                         }
+                        this.sync_single_input_var_tokens(entity, cx);
                         this.refresh_var_autocomplete(entity, window, cx);
                         cx.notify();
                     }
@@ -7529,6 +8069,7 @@ fn build_request_editors(
                             f.value = entity.read(cx).value().to_string();
                             this.persist_active_tab();
                         }
+                        this.sync_single_input_var_tokens(entity, cx);
                         this.refresh_var_autocomplete(entity, window, cx);
                         cx.notify();
                     }
@@ -7663,6 +8204,7 @@ fn build_request_editors(
                         this.active_param_values.insert(next, val);
                     }
                     this.sync_var_completion_snapshot();
+                    this.sync_all_var_highlights(cx);
                     this.persist_active_tab();
                     cx.notify();
                 }
@@ -7792,6 +8334,7 @@ fn build_request_editors(
                         *token = entity.read(cx).value().to_string();
                         this.persist_active_tab();
                     }
+                    this.sync_single_input_var_tokens(entity, cx);
                     this.refresh_var_autocomplete(entity, window, cx);
                     cx.notify();
                 }
@@ -7819,6 +8362,7 @@ fn build_request_editors(
                         *username = entity.read(cx).value().to_string();
                         this.persist_active_tab();
                     }
+                    this.sync_single_input_var_tokens(entity, cx);
                     this.refresh_var_autocomplete(entity, window, cx);
                     cx.notify();
                 }
@@ -7874,6 +8418,7 @@ fn build_request_editors(
                         *key = entity.read(cx).value().to_string();
                         this.persist_active_tab();
                     }
+                    this.sync_single_input_var_tokens(entity, cx);
                     this.refresh_var_autocomplete(entity, window, cx);
                     cx.notify();
                 }
@@ -7901,6 +8446,7 @@ fn build_request_editors(
                         *value = entity.read(cx).value().to_string();
                         this.persist_active_tab();
                     }
+                    this.sync_single_input_var_tokens(entity, cx);
                     this.refresh_var_autocomplete(entity, window, cx);
                     cx.notify();
                 }
@@ -7914,6 +8460,7 @@ fn build_request_editors(
         RequestEditors {
             url_input,
             body_editor,
+            body_var_decorations,
             script_before_editor,
             script_after_editor,
             query_inputs,

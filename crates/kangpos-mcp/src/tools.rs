@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use kangpos_core::exporters::postman::{
+    PostmanCollectionExportOptions, export_postman_collection, export_postman_environment,
+};
 use kangpos_core::http::{self, HttpResponse, HttpState, SendOptions};
 use kangpos_core::importers::curl::parse_curl;
 use kangpos_core::importers::parse_import_text;
@@ -43,6 +46,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
             | "get_template"
             | "list_history"
             | "export_curl"
+            | "export_postman"
     )
 }
 
@@ -141,6 +145,26 @@ pub fn list_tool_definitions(read_only: bool) -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "export_postman",
+            "description": "Export a space as a Postman Collection v2.1 JSON document or export an environment as a Postman Environment JSON document. Secret variable values are always omitted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string", "description": "ID of the space." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["collection", "environment"],
+                        "description": "What to export: 'collection' (default) or 'environment'."
+                    },
+                    "folder": { "type": "string", "description": "Optional folder path filter when exporting a collection." },
+                    "environment_id": { "type": "string", "description": "Optional environment ID (defaults to active environment) when exporting an environment or attaching collection variables." },
+                    "include_collection_variables": { "type": "boolean", "description": "When exporting a collection, include non-secret variables from the target environment as collection variables (default false)." }
+                },
+                "required": ["space_id"],
+                "additionalProperties": false
+            }
+        }),
     ];
 
     if !read_only {
@@ -156,6 +180,77 @@ pub fn list_tool_definitions(read_only: bool) -> Vec<Value> {
                         "icon": { "type": "string", "description": "Optional icon identifier." }
                     },
                     "required": ["name"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "create_environment",
+                "description": "Create a new environment in a space with optional initial variables, and optionally set it as the space's active environment.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "space_id": { "type": "string", "description": "ID of the space." },
+                        "name": { "type": "string", "description": "Environment name (e.g. Local, Staging, Production)." },
+                        "variables": {
+                            "type": "array",
+                            "description": "Optional initial variables.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": { "type": "string" },
+                                    "value": { "type": "string" },
+                                    "enabled": { "type": "boolean" },
+                                    "secret": { "type": "boolean" }
+                                },
+                                "required": ["key"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "set_active": { "type": "boolean", "description": "If true, set the new environment as the active environment for the space (default false)." }
+                    },
+                    "required": ["space_id", "name"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "update_environment",
+                "description": "Rename an environment and/or toggle whether it is the active environment for its space.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "environment_id": { "type": "string", "description": "ID of the environment." },
+                        "name": { "type": "string", "description": "Optional new name." },
+                        "set_active": { "type": "boolean", "description": "Optional: true activates this environment on its space; false clears it if currently active." }
+                    },
+                    "required": ["environment_id"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "delete_environment",
+                "description": "Delete an environment by ID (also removes its synced YAML file if the space is folder-synced).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "environment_id": { "type": "string", "description": "ID of the environment." }
+                    },
+                    "required": ["environment_id"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": "set_active_environment",
+                "description": "Set or clear the active environment for a space.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "space_id": { "type": "string", "description": "ID of the space." },
+                        "environment_id": {
+                            "type": ["string", "null"],
+                            "description": "Environment ID to activate, or null / omitted to clear the active environment."
+                        }
+                    },
+                    "required": ["space_id"],
                     "additionalProperties": false
                 }
             }),
@@ -415,7 +510,12 @@ pub async fn call_tool(
         "get_template" => tool_get_template(db, &args),
         "list_history" => tool_list_history(db, &args),
         "export_curl" => tool_export_curl(db, &args),
+        "export_postman" => tool_export_postman(db, &args),
         "create_space" => tool_create_space(db, &args),
+        "create_environment" => tool_create_environment(db, &args),
+        "update_environment" => tool_update_environment(db, &args),
+        "delete_environment" => tool_delete_environment(db, &args),
+        "set_active_environment" => tool_set_active_environment(db, &args),
         "upsert_environment_vars" => tool_upsert_environment_vars(db, &args),
         "create_template" => tool_create_template(db, &args),
         "update_template" => tool_update_template(db, &args),
@@ -890,6 +990,87 @@ fn tool_export_curl(db: &DatabaseManager, args: &Value) -> Result<Value, String>
     }))
 }
 
+fn tool_export_postman(db: &DatabaseManager, args: &Value) -> Result<Value, String> {
+    let space_id = required_str(args, "space_id")?;
+    let space = db.get_space(&space_id).map_err(|e| e.to_string())?;
+    let kind = optional_str(args, "kind").unwrap_or_else(|| "collection".into());
+    let explicit_env = optional_str(args, "environment_id");
+
+    match kind.as_str() {
+        "collection" => {
+            let folder_filter = optional_str(args, "folder")
+                .map(|f| normalize_folder_path(&f))
+                .filter(|f| !f.is_empty());
+            let include_vars = optional_bool(args, "include_collection_variables").unwrap_or(false);
+
+            let mut templates = db.list_templates(&space_id).map_err(|e| e.to_string())?;
+            let mut folders = db
+                .list_template_folders(&space_id)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref ff) = folder_filter {
+                let prefix = format!("{ff} / ");
+                templates.retain(|t| t.folder == *ff || t.folder.starts_with(&prefix));
+                folders.retain(|f| f.path == *ff || f.path.starts_with(&prefix));
+            }
+
+            let variables = if include_vars {
+                resolve_target_env(db, &space_id, explicit_env.as_deref())?
+                    .map(|e| env_variables_from_value(&e.variables))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            let doc = export_postman_collection(
+                &space.name,
+                &templates,
+                &folders,
+                &PostmanCollectionExportOptions {
+                    description: None,
+                    variables,
+                    include_secrets: false,
+                },
+            );
+            let json_text = serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("JSON serialize error: {e}"))?;
+            Ok(json!({
+                "kind": "collection",
+                "space_id": space.id,
+                "name": space.name,
+                "template_count": templates.len(),
+                "postman": doc,
+                "json": json_text,
+            }))
+        }
+        "environment" => {
+            let env = resolve_target_env(db, &space_id, explicit_env.as_deref())?
+                .ok_or_else(|| {
+                    "No environment found. Pass 'environment_id' or set an active environment on the space.".to_string()
+                })?;
+            if env.space_id != space_id {
+                return Err(format!(
+                    "Environment '{}' does not belong to space '{space_id}'",
+                    env.id
+                ));
+            }
+            let doc = export_postman_environment(&env, false);
+            let json_text = serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("JSON serialize error: {e}"))?;
+            Ok(json!({
+                "kind": "environment",
+                "space_id": space.id,
+                "environment_id": env.id,
+                "name": env.name,
+                "postman": doc,
+                "json": json_text,
+            }))
+        }
+        other => Err(format!(
+            "Invalid 'kind' value '{other}': expected 'collection' or 'environment'"
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Mutating / Authoring tools
 
@@ -930,6 +1111,154 @@ struct UpsertVarInput {
     value: Option<String>,
     enabled: Option<bool>,
     secret: Option<bool>,
+}
+
+fn tool_create_environment(db: &DatabaseManager, args: &Value) -> Result<Value, String> {
+    let space_id = required_str(args, "space_id")?;
+    let _ = db.get_space(&space_id).map_err(|e| e.to_string())?;
+    let name = required_str(args, "name")?;
+    let set_active = optional_bool(args, "set_active").unwrap_or(false);
+
+    let mut vars: Vec<EnvVariable> = Vec::new();
+    if let Some(raw_vars) = args.get("variables") {
+        let inputs: Vec<UpsertVarInput> = serde_json::from_value(raw_vars.clone())
+            .map_err(|e| format!("Invalid 'variables' array: {e}"))?;
+        for item in inputs {
+            let key = item.key.trim().to_string();
+            if key.is_empty() {
+                return Err("Variable key cannot be empty".into());
+            }
+            let env_var = EnvVariable {
+                key: key.clone(),
+                value: item.value.unwrap_or_default(),
+                enabled: item.enabled.unwrap_or(true),
+                secret: if item.secret == Some(true) {
+                    Some(true)
+                } else {
+                    None
+                },
+            };
+            if let Some(existing) = vars.iter_mut().find(|v| v.key == key) {
+                *existing = env_var;
+            } else {
+                vars.push(env_var);
+            }
+        }
+    }
+
+    let created = db
+        .create_environment(&space_id, &name, &env_variables_to_value(&vars))
+        .map_err(|e| e.to_string())?;
+    let _ = sync::write_environment(db, &created.id);
+
+    let mut is_active = false;
+    if set_active {
+        db.update_space(
+            &space_id,
+            UpdateSpaceInput {
+                active_environment_id: Some(Some(created.id.clone())),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        is_active = true;
+    }
+
+    Ok(format_environment_masked(&created, is_active))
+}
+
+fn tool_update_environment(db: &DatabaseManager, args: &Value) -> Result<Value, String> {
+    let env_id = required_str(args, "environment_id")?;
+    let existing = db.get_environment(&env_id).map_err(|e| e.to_string())?;
+    let name = optional_str(args, "name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let set_active = optional_bool(args, "set_active");
+
+    let updated = if name.is_some() {
+        let u = db
+            .update_environment(
+                &env_id,
+                UpdateEnvironmentInput {
+                    name,
+                    variables: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = sync::write_environment(db, &u.id);
+        u
+    } else {
+        existing
+    };
+
+    let mut space = db.get_space(&updated.space_id).map_err(|e| e.to_string())?;
+    if let Some(active) = set_active {
+        if active {
+            space = db
+                .update_space(
+                    &updated.space_id,
+                    UpdateSpaceInput {
+                        active_environment_id: Some(Some(updated.id.clone())),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        } else if space.active_environment_id.as_deref() == Some(updated.id.as_str()) {
+            space = db
+                .update_space(
+                    &updated.space_id,
+                    UpdateSpaceInput {
+                        active_environment_id: Some(None),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let is_active = space.active_environment_id.as_deref() == Some(updated.id.as_str());
+    Ok(format_environment_masked(&updated, is_active))
+}
+
+fn tool_delete_environment(db: &DatabaseManager, args: &Value) -> Result<Value, String> {
+    let env_id = required_str(args, "environment_id")?;
+    let _ = db.get_environment(&env_id).map_err(|e| e.to_string())?;
+    let _ = sync::remove_environment(db, &env_id);
+    db.delete_environment(&env_id).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "deleted": true,
+        "environment_id": env_id,
+    }))
+}
+
+fn tool_set_active_environment(db: &DatabaseManager, args: &Value) -> Result<Value, String> {
+    let space_id = required_str(args, "space_id")?;
+    let _ = db.get_space(&space_id).map_err(|e| e.to_string())?;
+    let env_id = optional_str(args, "environment_id").filter(|s| !s.trim().is_empty());
+
+    if let Some(ref eid) = env_id {
+        let env = db.get_environment(eid).map_err(|e| e.to_string())?;
+        if env.space_id != space_id {
+            return Err(format!(
+                "Environment '{eid}' does not belong to space '{space_id}'"
+            ));
+        }
+    }
+
+    let updated_space = db
+        .update_space(
+            &space_id,
+            UpdateSpaceInput {
+                active_environment_id: Some(env_id),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "space_id": updated_space.id,
+        "active_environment_id": updated_space.active_environment_id,
+    }))
 }
 
 fn tool_upsert_environment_vars(db: &DatabaseManager, args: &Value) -> Result<Value, String> {

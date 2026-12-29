@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Input, InputState, TextDecorationCollection, Textarea, TextareaState,
+};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
@@ -23,6 +25,7 @@ use kangpos_core::{
 
 use crate::studio::KangPosView;
 use crate::theme::{ArcSpaceTheme, StudioPalette, method_color};
+use crate::var_highlight::{render_highlighted_url_preview, var_highlighted_input};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestSection {
@@ -69,6 +72,7 @@ pub struct ParamDefInputs {
 pub struct RequestEditors {
     pub url_input: Entity<InputState>,
     pub body_editor: Entity<EditorState>,
+    pub body_var_decorations: TextDecorationCollection,
     pub script_before_editor: Entity<EditorState>,
     pub script_after_editor: Entity<EditorState>,
     pub query_inputs: Vec<KvRowInputs>,
@@ -220,10 +224,14 @@ pub fn render_request_pane(
                                         .min_w_0()
                                         .font_family(mono_font.clone())
                                         .child(
-                                            Input::new(&editors.url_input)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .small(),
+                                            var_highlighted_input(
+                                                &editors.url_input,
+                                                mono_font.clone(),
+                                                arc,
+                                                palette,
+                                                cx.entity().downgrade(),
+                                            )
+                                            .small(),
                                         ),
                                 ),
                         )
@@ -384,16 +392,12 @@ pub fn render_request_pane(
                                             .size(px(10.5))
                                             .text_color(palette.text_muted),
                                     )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono_font.clone())
-                                            .text_size(px(10.5))
-                                            .text_color(palette.text_secondary)
-                                            .child(preview_url),
-                                    )
+                                    .child(render_highlighted_url_preview(
+                                        &preview_url,
+                                        &mono_font,
+                                        arc,
+                                        palette,
+                                    ))
                                     .child(
                                         Icon::new(IconName::Copy)
                                             .size(px(10.5))
@@ -1708,10 +1712,14 @@ fn render_kv_section(
                                         .min_w_0()
                                         .font_family(mono_font.clone())
                                         .child(
-                                            Input::new(&inp.key)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .xsmall(),
+                                            var_highlighted_input(
+                                                &inp.key,
+                                                mono_font.clone(),
+                                                arc,
+                                                palette,
+                                                cx.entity().downgrade(),
+                                            )
+                                            .xsmall(),
                                         ),
                                 ),
                         )
@@ -1733,10 +1741,14 @@ fn render_kv_section(
                                         .min_w_0()
                                         .font_family(mono_font.clone())
                                         .child(
-                                            Input::new(&inp.value)
-                                                .appearance(false)
-                                                .bordered(false)
-                                                .xsmall(),
+                                            var_highlighted_input(
+                                                &inp.value,
+                                                mono_font.clone(),
+                                                arc,
+                                                palette,
+                                                cx.entity().downgrade(),
+                                            )
+                                            .xsmall(),
                                         ),
                                 ),
                         )
@@ -1974,10 +1986,14 @@ fn render_body_section(
                                                     .min_w_0()
                                                     .font_family(mono_font.clone())
                                                     .child(
-                                                        Input::new(&inp.key)
-                                                            .appearance(false)
-                                                            .bordered(false)
-                                                            .xsmall(),
+                                                        var_highlighted_input(
+                                                            &inp.key,
+                                                            mono_font.clone(),
+                                                            arc,
+                                                            palette,
+                                                            cx.entity().downgrade(),
+                                                        )
+                                                        .xsmall(),
                                                     ),
                                             ),
                                     )
@@ -2018,10 +2034,14 @@ fn render_body_section(
                                                     .min_w_0()
                                                     .font_family(mono_font.clone())
                                                     .child(
-                                                        Input::new(&inp.value)
-                                                            .appearance(false)
-                                                            .bordered(false)
-                                                            .xsmall(),
+                                                        var_highlighted_input(
+                                                            &inp.value,
+                                                            mono_font.clone(),
+                                                            arc,
+                                                            palette,
+                                                            cx.entity().downgrade(),
+                                                        )
+                                                        .xsmall(),
                                                     ),
                                             ),
                                     )
@@ -2145,6 +2165,8 @@ fn render_auth_section(
                 .child(label)
         };
 
+    let mono_font = cx.theme().mono_font_family.clone();
+    let studio_weak = cx.entity().downgrade();
     let field_row = |label: &'static str, input: &Entity<InputState>| {
         v_flex()
             .gap(px(4.0))
@@ -2169,7 +2191,17 @@ fn render_auth_section(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(input).appearance(false).bordered(false).small()),
+                            .font_family(mono_font.clone())
+                            .child(
+                                var_highlighted_input(
+                                    input,
+                                    mono_font.clone(),
+                                    arc,
+                                    palette,
+                                    studio_weak.clone(),
+                                )
+                                .small(),
+                            ),
                     ),
             )
     };

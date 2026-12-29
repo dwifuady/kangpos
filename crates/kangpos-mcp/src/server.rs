@@ -283,7 +283,7 @@ mod tests {
             .handle_request(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }))
             .await
             .unwrap();
-        assert_eq!(tools_list["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(tools_list["result"]["tools"].as_array().unwrap().len(), 25);
 
         let space = call_ok(&server, "create_space", json!({ "name": "Demo Space" })).await;
         let space_id = space["id"].as_str().unwrap().to_string();
@@ -833,8 +833,10 @@ paths:
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
         assert!(names.contains(&"list_spaces"));
+        assert!(names.contains(&"export_postman"));
+        assert!(!names.contains(&"create_environment"));
         assert!(!names.contains(&"create_template"));
         assert!(!names.contains(&"send_request"));
 
@@ -853,5 +855,116 @@ paths:
         )
         .await;
         assert!(err2.to_ascii_lowercase().contains("read-only"));
+    }
+
+    #[tokio::test]
+    async fn environment_lifecycle_and_postman_export_tools() {
+        let (server, _db) = test_server(false);
+        let space = call_ok(&server, "create_space", json!({ "name": "Checkout API" })).await;
+        let space_id = space["id"].as_str().unwrap();
+
+        let created = call_ok(
+            &server,
+            "create_environment",
+            json!({
+                "space_id": space_id,
+                "name": "Staging",
+                "set_active": true,
+                "variables": [
+                    { "key": "baseUrl", "value": "https://staging.example.com" },
+                    { "key": "token", "value": "secret-abc-999", "secret": true }
+                ]
+            }),
+        )
+        .await;
+        let env_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["name"], "Staging");
+        assert_eq!(created["is_active"], true);
+        assert!(!created.to_string().contains("secret-abc-999"));
+        assert!(created.to_string().contains(SECRET_MASK));
+
+        let renamed = call_ok(
+            &server,
+            "update_environment",
+            json!({ "environment_id": env_id, "name": "Staging EU" }),
+        )
+        .await;
+        assert_eq!(renamed["name"], "Staging EU");
+        assert_eq!(renamed["is_active"], true);
+
+        let cleared = call_ok(
+            &server,
+            "set_active_environment",
+            json!({ "space_id": space_id, "environment_id": null }),
+        )
+        .await;
+        assert!(cleared["active_environment_id"].is_null());
+
+        let reactivated = call_ok(
+            &server,
+            "set_active_environment",
+            json!({ "space_id": space_id, "environment_id": env_id }),
+        )
+        .await;
+        assert_eq!(reactivated["active_environment_id"], env_id);
+
+        call_ok(
+            &server,
+            "create_template",
+            json!({
+                "space_id": space_id,
+                "name": "Create Order",
+                "folder": "Orders",
+                "request": {
+                    "method": "POST",
+                    "url": "{{baseUrl}}/orders"
+                }
+            }),
+        )
+        .await;
+
+        let exported_col = call_ok(
+            &server,
+            "export_postman",
+            json!({
+                "space_id": space_id,
+                "kind": "collection",
+                "include_collection_variables": true
+            }),
+        )
+        .await;
+        assert_eq!(exported_col["kind"], "collection");
+        assert_eq!(exported_col["template_count"], 1);
+        assert!(!exported_col.to_string().contains("secret-abc-999"));
+        assert_eq!(exported_col["postman"]["info"]["name"], "Checkout API");
+
+        let exported_env = call_ok(
+            &server,
+            "export_postman",
+            json!({
+                "space_id": space_id,
+                "kind": "environment"
+            }),
+        )
+        .await;
+        assert_eq!(exported_env["kind"], "environment");
+        assert_eq!(exported_env["postman"]["name"], "Staging EU");
+        assert!(!exported_env.to_string().contains("secret-abc-999"));
+
+        let deleted = call_ok(
+            &server,
+            "delete_environment",
+            json!({ "environment_id": env_id }),
+        )
+        .await;
+        assert_eq!(deleted["deleted"], true);
+
+        let envs_after = call_ok(
+            &server,
+            "list_environments",
+            json!({ "space_id": space_id }),
+        )
+        .await;
+        assert!(envs_after["environments"].as_array().unwrap().is_empty());
     }
 }
